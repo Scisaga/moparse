@@ -391,6 +391,12 @@ REVIEW_REPRESENTATION_POLICIES[('pingan-strategy-cards-p008-011', 298)] = 'mixed
 REVIEW_SOURCE_OVERRIDES = {
     ('pingan-strategy-cards-p008-011', 298): {'binding_qualifiers': {'tense': 'present'}},
 }
+for _line, _terms in ((783, [('LM', 'language model'), ('MoE', 'mixture of experts.')]),
+                      (797, [('LM', 'language model'), ('MoE', 'mixture of experts'), ('e', 'estimated.')])):
+    _key = ('iea-inference-energy-boxes-p043-048', _line)
+    REVIEW_TYPED_ASSERTIONS[_key] = [('', term, meaning, {}) for term, meaning in _terms]
+    REVIEW_REPRESENTATION_POLICIES[_key] = 'mixed'
+    REVIEW_SOURCE_OVERRIDES[_key] = {'field_delimiter': '=', 'record_markers': ['Notes:']}
 REVIEW_TYPED_ASSERTIONS[('pingan-results-announcement-p001', 13)] = [
     ('', 'Stock Code', '2318 (HKD counter) and 82318 (RMB counter)', {}),
 ]

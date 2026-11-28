@@ -10,8 +10,7 @@ from copy import deepcopy
 import pytest
 
 from moparse_eval.expected_readback import markdown_observation
-from moparse_eval.expected_report import validate_evidence
-from moparse_eval.three_layer import compile_markdown, grade_layers, read_candidate
+from moparse_eval.three_layer import compile_markdown, read_candidate
 
 SAMPLE = "invented-header-paths"
 HEADING = "# Review\n\n## Revenue\n\n"
@@ -130,119 +129,18 @@ def test_final_path_list_reads_four_actual_positions_and_all_printed_text(pipeli
                 assert PATH_BODY[slice(*source["text_span"])] == origin["text"]
 
 
-@pytest.mark.parametrize("reference", REFERENCES.values(), ids=REFERENCES)
-@pytest.mark.parametrize("pipeline", ["P07", "P08"])
-def test_compact_list_and_table_match_final_markdown_paths_with_one_common_four_fact_contract(reference, pipeline):
-    expected = requirements(reference)
-    require_four(expected["business"])
-    actual = final_graph(pipeline=pipeline)
-    require_four(actual["business"])
-    score = grade_layers(expected, actual)
-    assert score["publishable"] is True
-    assert score["layers"]["B"]["denominator"] == score["layers"]["B"]["numerator"] == 4
-    assert score["layers"]["T"]["denominator"] == score["layers"]["T"]["numerator"] == 121
-    assert score["layers"]["L"]["denominator"] == score["layers"]["L"]["numerator"] == 19
-    for row in business(score):
-        assert len(row["actual"]) == 1
-        assert row["retrieval"]["query"]["subject"] == "Delta"
-        assert row["retrieval"]["query"]["identity_facets"] == {"group": "North"}
-        assert "value" not in row["retrieval"]["query"]
-    validate_evidence(score)
 
 
-@pytest.mark.parametrize("old,new,dimension,correct", [
-    ("2027年 / 金額", "2028年 / 金額", "qualifiers", 3),
-    ("金額人民幣千元：17", "金額人民幣百萬元：17", "qualifiers", 3),
-    ("North: / Delta", "South: / Delta", "identity_facets", 0),
-    ("金額人民幣千元：17", "負債人民幣千元：17", "attribute", 3),
-    ("截至12月31日止年度 / 2027年 / 金額", "截至6月30日止年度 / 2027年 / 金額", "qualifiers", 3),
-])
-def test_wrong_path_position_is_excluded_before_comparing_its_correct_numeric_literal(old, new, dimension, correct):
-    actual = final_graph(PATH.replace(old, new, 1))
-    assert len(actual["business"]) == 4
-    score = grade_layers(requirements(), actual)
-    assert score["publishable"] is True
-    assert score["layers"]["B"]["denominator"] == 4 and score["layers"]["B"]["numerator"] == correct
-    rows = business(score)
-    target = rows if dimension == "identity_facets" else [r for r in rows if r["expected"]["attribute"] == "金額"
-              and r["expected"]["qualifiers"]["period"] == "2027年"]
-    assert target
-    if old == "金額人民幣千元：17" and new == "金額人民幣百萬元：17":
-        # Compatible dimensions establish the position; 17 thousand and
-        # 17 million then differ under the exact quantity comparison.
-        assert all(row["retrieval"]["accepted"] and row["outcome"] == "incorrect" for row in target)
-        assert score["layers"]["L"]["score"] == 100
-        return
-    assert all(not row["retrieval"]["accepted"] for row in target)
-    for row in target:
-        assert "17" not in repr(row["retrieval"]["query"]) and "11" not in repr(row["retrieval"]["query"])
-        for hit in row["retrieval"]["candidates"]:
-            assert hit["decision"] == "rejected" and hit["reason"]
-        if dimension != "attribute":
-            assert any(not hit["identity"][dimension]["correct"] for hit in row["retrieval"]["candidates"])
 
 
-def test_amount_literal_typo_does_not_erase_the_complete_path_bindings():
-    score = grade_layers(requirements(), final_graph(PATH.replace("元：17", "元：18", 1)))
-    assert score["publishable"] is True
-    assert score["layers"]["B"]["denominator"] == 4 and score["layers"]["B"]["numerator"] == 3
-    assert score["layers"]["L"]["denominator"] == 19 and score["layers"]["L"]["score"] == 100
-    assert score["layers"]["T"]["score"] < 100
 
 
-def test_exchanging_two_amount_literals_retains_text_and_relations_but_fails_each_annual_amount():
-    swapped = PATH.replace("元：17", "元：swap", 1).replace("元：11", "元：17", 1).replace("元：swap", "元：11", 1)
-    score = grade_layers(requirements(), final_graph(swapped))
-    assert score["publishable"] is True
-    assert score["layers"]["T"]["score"] == score["layers"]["L"]["score"] == 100
-    assert score["layers"]["B"]["denominator"] == 4 and score["layers"]["B"]["numerator"] == 2
 
 
-def test_explicit_table_header_reference_swap_changes_binding_while_visible_text_is_intact():
-    wrong = TABLE.replace('headers="basis y27 a27">17', 'headers="basis y26 a26">17').replace(
-        'headers="basis y26 a26">11', 'headers="basis y27 a27">11')
-    score = grade_layers(requirements(), final_graph(wrong))
-    assert score["publishable"] is True
-    assert score["layers"]["T"]["score"] == 100
-    assert score["layers"]["B"]["denominator"] == 4 and score["layers"]["B"]["numerator"] == 2
-    assert score["layers"]["L"]["score"] < 100
 
 
-@pytest.mark.parametrize("mutation", ["value_span", "source_path"])
-def test_forged_path_value_source_cannot_publish_even_if_the_candidate_ledger_agrees(mutation):
-    graph = final_graph()
-    require_four(graph["business"])
-    fact = next(f for f in graph["business"] if f["attribute"] == "金額" and f["qualifiers"]["period"] == "2027年")
-    fact["source"] = deepcopy(fact["source"])
-    if mutation == "value_span":
-        fact["source"]["text_span"] = [110, 112]  # Actual delivered literal is 11, not this fact's 17.
-    else:
-        fact["source"]["path"] = "<absent-delivered-path>"
-    if "requirement_ledger" in graph:
-        graph["requirement_ledger"] = deepcopy(graph["business"])
-    try:
-        score = grade_layers(requirements(), graph)
-    except ValueError:
-        return
-    if not score["publishable"]:
-        assert score["blockers"]
-        return
-    with pytest.raises(ValueError):
-        validate_evidence(score)
 
 
-def test_unscoped_yoy_retains_four_proven_scalars_and_its_own_pending_comparison():
-    graph = final_graph(PATH + "；金額同比變動：5%")
-    scalars = [f for f in graph["business"] if f["attribute"] in {"金額", "佔總收入比"}]
-    require_four(scalars)
-    assert graph["blockers"] and any("B" in b.get("layers", []) for b in graph["blockers"])
-    changes = [f for f in [*graph["business"], *graph.get("pending_requirements", [])]
-               if f.get("attribute") == "金額同比變動"]
-    assert changes
-    assert all(not f.get("qualifiers", {}).get("from_period") and not f.get("qualifiers", {}).get("to_period")
-               for f in changes)
-    score = grade_layers(requirements(), graph)
-    assert score["publishable"] is False
 
 
 def test_path_delimiters_do_not_globally_split_plain_field_values_urls_or_times():

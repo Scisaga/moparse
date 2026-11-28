@@ -11,18 +11,14 @@ from copy import deepcopy
 import pytest
 
 from moparse_eval.expected_readback import read_expected
-from moparse_eval.expected_report import validate_evidence
-from moparse_eval.narrative_requirements import read_narrative
 from moparse_eval.requirement_graph import (
     compile_requirement_graph,
-    evaluation_projection,
     validate_requirement_graph,
 )
 from moparse_eval.source_obligations import (
     audit_source_obligations,
     build_source_obligation_inventory,
 )
-from moparse_eval.three_layer import grade_layers, read_candidate_markdown
 
 CASES = [
     ("The company helps customers.", "help", "customers", "present"),
@@ -45,53 +41,8 @@ def _authored(tmp_path, text):
     return read_expected({"id": "invented-action", "document_id": "invented-action", "source_pages": [1]}, tmp_path)
 
 
-@pytest.mark.parametrize("text,action,obj,tense", CASES)
-def test_supported_action_survives_production_compilation_audit_projection_and_final_grade(
-        tmp_path, text, action, obj, tense):
-    authored = _authored(tmp_path, text)
-    before = deepcopy(authored)
-    inventory = build_source_obligation_inventory(authored)
-    direct = read_narrative(text, authored["targets"][0]["reference"])
-    assert direct["complete"]
-    assert [(row["subject"], row["attribute"], row["object"]) for row in direct["facts"]] == [
-        ("The company", action, obj)]
-    graph = compile_requirement_graph(authored)
-    assert graph["source_obligation_inventory"] == inventory
-    assert graph["semantic_complete"], graph["unresolved"]
-    audit = audit_source_obligations(inventory, graph)
-    assert audit["semantic_complete"]
-    assert all(row["status"] != "pending" for row in audit["dispositions"])
-    assert any(row["semantic_type"] == "assertive_proposition" for row in inventory["obligations"])
-    validate_requirement_graph(graph, expected=authored)
-    projection = evaluation_projection(graph)
-    assert [(row["subject"], row["attribute"], row["object"], row["qualifiers"]["tense"])
-            for row in projection["business"]] == [("The company", action, obj, tense)]
-    result = grade_layers(projection, read_candidate_markdown(text, sample_id="invented-action"))
-    assert result["publishable"], result["blockers"]
-    assert result["layers"]["B"]["numerator"] == result["layers"]["B"]["denominator"] == 1
-    assert result["layers"]["L"]["numerator"] == result["layers"]["L"]["denominator"]
-    validate_evidence(result)
-    assert authored == before
 
 
-def test_printed_reference_field_bridges_local_label_and_directive_sources(tmp_path):
-    authored = _authored(tmp_path, "Revenue: See Note 3.")
-    graph = compile_requirement_graph(authored)
-    assert graph["semantic_complete"], graph["unresolved"]
-    [reference] = graph["explicit_references"]
-    assert reference["target"] == {"role": "reference_target", "kind": "numbered_reference",
-                                  "reference_kind": "note", "identifier": "3"}
-    assert reference["owner_proof"]["owner"] == {
-        "identity": {"role": "printed_field", "attribute": "Revenue"}, "scope": []}
-    assert graph["projections"]["B"] == []
-    assert len(graph["projections"]["L"]) == 2
-    validate_requirement_graph(graph, expected=authored)
-    result = grade_layers(evaluation_projection(graph),
-                          read_candidate_markdown("Revenue: See Note 3.", sample_id="invented-action"))
-    assert result["layers"]["L"]["score"] == 100
-    assert result["layers"]["L"]["numerator"] == result["layers"]["L"]["denominator"] == 2
-    assert result["layers"]["B"]["denominator"] == 0
-    validate_evidence(result)
 
 
 @pytest.mark.parametrize("mutation", ["owner", "neighbor_owner", "neighbor_directive", "missing_scope_edge", "missing_target_edge"])

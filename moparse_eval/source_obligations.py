@@ -17,6 +17,7 @@ from collections import Counter, defaultdict
 from typing import Any
 
 from .action_forms import AUDITED_ACTION_FORMS
+from .lexical_content import legal_name_label, printed_operator
 
 _PREDICATE = re.compile(
     r"\b(?:is|are|was|were|be|owns?|owned|holds?|held|acquires?|acquired|"
@@ -49,7 +50,7 @@ _POSTPREDICATE_SCOPE = re.compile(
     r"of|to|on|onto|outside|over|past|pending|per|regarding|since|through|throughout|till|toward|towards|under|"
     r"underneath|until|upon|via|versus|with|within|without)\b", re.I)
 _DECLARATION = re.compile(r"(?:(?:截至|於|于)[^。;；\n，,]{1,35}(?:止年度|止期间|止期間|年度)[，,]\s*)?"
-                          r"(?:Units?|Currency|Period|Year|(?:金[額额])?(?:单位|單位)|币种|幣種|期间|期間|年度)\s*[:：=]\s*[^。.!?！？;；]+[。.]?", re.I)
+                          r"(?:Units?|Currency|Period|Year|(?:金[額额]|[货貨][币幣])?(?:单位|單位)|币种|幣種|期间|期間|年度)\s*[:：=]\s*[^。.!?！？;；]+[。.]?", re.I)
 _SCHEMA_CONTROL = re.compile(r"Attribute|Property|Field|Value|Metric|Item|Record|Group|Section|属性|屬性|字段|值|指标|指標|项目|項目|分组|分組", re.I)
 _ACTION_MEANING = dict(AUDITED_ACTION_FORMS)
 _PUNCTUATION = set(":：=;；,.。!?！？()（）[]【】{}\"“”'‘’、，/\\|-–—")
@@ -72,6 +73,18 @@ SEMANTIC_OBLIGATION_TYPES = frozenset({
     "nominal_label", "enumeration_member", "navigation_reference",
     "document_composition", "non_assertive_content", "unknown",
 })
+
+
+def declared_group_context(item):
+    def labels(value):
+        if isinstance(value, str):
+            return [value] if value else []
+        return [label for label in value or () if isinstance(label, str) and label]
+    context = labels(item.get("scope"))
+    group = labels(item.get("identity_facets", {}).get("group"))
+    if group and context[-len(group):] != group:
+        context += group
+    return context
 
 
 def _fragment_contract(fragment, entry, target, non_applicability_rule, navigation):
@@ -252,7 +265,8 @@ def build_source_obligation_inventory(expected: dict[str, Any]) -> dict[str, Any
                 na = None
                 if detail.get("cell", {}).get("is_column_header"):
                     na = "printed_column_header_context"
-                elif target["kind"] in {"heading", "image_caption"} and not _PREDICATE.search(_syntax_mask(fragment)):
+                elif target["kind"] in {"heading", "image_caption"} and (not _PREDICATE.search(_syntax_mask(fragment))
+                        or target["kind"] == "image_caption" and legal_name_label(fragment)):
                     na = "printed_nonassertive_heading_or_caption"
                 elif _DECLARATION.fullmatch(fragment.strip()):
                     na = "printed_qualifier_declaration"
@@ -292,9 +306,12 @@ def build_source_obligation_inventory(expected: dict[str, Any]) -> dict[str, Any
             mask = _semantic_syntax(text)
             for match in _PREDICATE.finditer(mask):
                 add("relation", entry, *match.span(), ("B", "L"), "printed_predicate_requires_bound_roles")
+            operator_spans = set()
             for match in _OPERATORS.finditer(mask):
+                if not printed_operator(text, match):
+                    continue
+                operator_spans.add(match.span())
                 add("qualifier", entry, *match.span(), ("B", "L"), "printed_operator_requires_scope")
-            operator_spans = {match.span() for match in _OPERATORS.finditer(mask)}
             for start, end in _segments(text):
                 segment = mask[start:end]
                 predicates = list(_PREDICATE.finditer(segment))
@@ -367,8 +384,14 @@ def _same_source(outer, inner):
         return False
     outer_lines, inner_lines = outer.get('lines', [0, 0]), inner.get('lines', [0, 0])
     if len(outer_lines) != 2 or len(inner_lines) != 2:
-        return bool(outer.get('joined_fragments') and outer.get('joined_fragments') == inner.get('joined_fragments')
-                    and all(outer.get(key) == inner.get(key) for key in ('block', 'native_path')))
+        if outer.get('joined_fragments') or inner.get('joined_fragments'):
+            return bool(outer.get('joined_fragments') == inner.get('joined_fragments')
+                        and all(outer.get(key) == inner.get(key) for key in ('block', 'native_path', 'page')))
+        # Native records need no Markdown line numbers. Both sides must name
+        # the exact physical block, page, sub-line and cell if one is present.
+        return (outer_lines == inner_lines == [] and bool(outer.get('path') and outer.get('block'))
+                and all(outer.get(key) == inner.get(key) for key in
+                        ('block', 'page', 'block_lines', 'native_path', 'row', 'col')))
     a, b = outer_lines
     c, d = inner_lines
     return a <= c <= d <= b
@@ -377,8 +400,8 @@ def _same_source(outer, inner):
 def _same_statement(outer, inner):
     if not _same_source(outer, inner):
         return False
-    span = outer.get("text_span")
-    other = inner.get("text_span")
+    span = outer.get("cell_text_span", outer.get("text_span"))
+    other = inner.get("cell_text_span", inner.get("text_span"))
     return (other is not None and span[0] <= other[0] <= other[1] <= span[1]) if span else True
 
 
@@ -416,6 +439,19 @@ def _range(entry, source):
         return (0, len(entry["text"])) if source.get("lines") == entry["source"].get("lines") else None
     a, b = bounds
     return (a - offset, b - offset) if 0 <= a - offset <= b - offset <= len(entry["text"]) else None
+
+
+def _ends_field_label(entry, end, fact):
+    text = entry['text']
+    if re.match(r'\s*[:：]', text[end:]):
+        return True
+    suffix = re.match(r'\s*[(（]([^()（）]+)[)）]\s*[:：]', text[end:])
+    if not suffix or suffix[1] != fact.get('qualifiers', {}).get('unit'):
+        return False
+    source = (fact.get('qualifier_sources', {}).get('unit')
+              or fact.get('qualifier_provenance', {}).get('unit', {}).get('source'))
+    origin = _range(entry, source)
+    return origin == (end + suffix.start(1), end + suffix.end(1))
 
 
 def _walk(value):
@@ -600,6 +636,23 @@ def _role_evidence(entry, facts, *, materials=()):
                 continue
         period_source = fact.get("qualifier_sources", {}).get("period") or fact.get("qualifier_provenance", {}).get("period", {}).get("source", {})
         period_range = _range(entry, period_source)
+        shared_unit_bounds = None
+        if period_range and value_range and not entry.get('cell'):
+            label = _range(entry, fact.get('attribute_source', {}))
+            unit = _range(entry, fact.get('qualifier_sources', {}).get('unit', {}))
+            name = fact.get('attribute', '')
+            basis = fact.get('role_basis')
+            # A compound record may put its unit between the row name and
+            # delimiter, including when the row name itself contains a colon.
+            if (label and unit and label[1] <= unit[0] < unit[1] <= period_range[0]
+                    and isinstance(basis, dict) and basis.get('period_selector', {}).get('source') == period_source
+                    and entry['text'][slice(*label)] == name
+                    and entry['text'][slice(*unit)] == fact.get('qualifiers', {}).get('unit')):
+                before = entry['text'][label[1]:unit[0]].strip()
+                after = entry['text'][unit[1]:].lstrip()
+                close = {'/': '', '(': ')', '（': '）'}.get(before)
+                if close is not None and after.startswith(close) and re.match(r'\s*[:：]', after[len(close):]):
+                    shared_unit_bounds = unit
         if not fact.get("predicate") and value_range and period_range and not entry.get("cell"):
             fragments = list(_segments(entry["text"]))
             if not any(a <= period_range[0] < period_range[1] <= value_range[0] < value_range[1] <= b
@@ -616,7 +669,9 @@ def _role_evidence(entry, facts, *, materials=()):
                     # following members; an inline unit from another member
                     # may not. Only the original label before ':' can do so.
                     delimiter = re.search(r"[:：=]", entry["text"])
-                    if delimiter is None or unit_range[1] > delimiter.start():
+                    inside_shared_unit = (shared_unit_bounds and shared_unit_bounds[0] <= unit_range[0]
+                                          and unit_range[1] <= shared_unit_bounds[1])
+                    if not inside_shared_unit and (delimiter is None or unit_range[1] > delimiter.start()):
                         wrong_local_unit = True
             if wrong_local_unit:
                 continue
@@ -665,11 +720,32 @@ def _role_evidence(entry, facts, *, materials=()):
                     and re.match(r'[:：]', entry['text'][actor[1]:]) and len(companions) >= 2
                     and ((measured['matched'] and measured['value'] == fact['value'])
                          or raw in {'不適用', '不适用', '–', '—', '-'} and raw == fact['value']))
-            direct_change = bool(value_range and re.fullmatch(
-                r"(?:金[額额])?同比[變变][動动]|YoY(?:\s+change)?|增[減减](?:幅度)?|[變变][化動动]額|变化额|变动额", fact.get("attribute", ""), re.I)
+            from .series_requirements import _PRINTED_COMPARISON
+
+            relative = _PRINTED_COMPARISON.fullmatch(fact.get('attribute', ''))
+            basis = _range(entry, fact.get('qualifier_sources', {}).get('comparison_basis', {}))
+            relative_bound = (relative and basis == (origin[0] + relative.start('basis'), origin[0] + relative.end('basis'))
+                              and relative['basis'] == fact.get('qualifiers', {}).get('comparison_basis'))
+            between = entry['text'][origin[1]:value_range[0]] if value_range else ''
+            signs = [_range(entry, s) for s in fact.get('accounting_sign_sources', [])]
+            if value_range and len(signs) == 2 and all(signs):
+                left, right = signs
+                raw = _range(entry, fact['source'])
+                if (raw and left == (raw[0], raw[0] + 1) and right == (raw[1] - 1, raw[1])
+                        and (entry['text'][slice(*left)], entry['text'][slice(*right)]) in {('(', ')'), ('（', '）')}
+                        and left[1] == value_range[0] and right[0] >= value_range[1]):
+                    from .measurement_evidence import read_measurement_literal
+
+                    inner = read_measurement_literal(entry['text'][left[1]:right[0]], _origin(entry['source'], left[1], right[0]))
+                    if (inner['matched'] and inner['value'] == fact['value'] and inner['sources']['value'] == fact['value_source']
+                            and inner['unit'] == fact['qualifiers'].get('unit') and inner['sources'].get('unit') == fact['qualifier_sources'].get('unit')):
+                        between = entry['text'][origin[1]:left[0]]
+                        evidence.extend({'span': list(s), 'requirement': fact['id'], 'role': 'printed_accounting_sign'} for s in signs)
+            direct_change = bool(value_range and (relative_bound or re.fullmatch(
+                r"(?:金[額额])?同比[變变][動动]|YoY(?:\s+change)?|增[減减](?:幅度)?|[變变][化動动]額|变化额|变动额", fact.get("attribute", ""), re.I))
                 and re.fullmatch(r"\s*(?:[:：]\s*)?(?:增长|增長|增加|上升|下降|减少|減少)?\s*",
-                                 entry["text"][origin[1]:value_range[0]]))
-            if not re.match(r"\s*[:：=]", tail) and not re.match(
+                                 between))
+            if not shared_unit_bounds and not _ends_field_label(entry, origin[1], fact) and not re.match(r"\s*=", tail) and not re.match(
                     r"\s*;\s*(?:Year Ended|As of|As at|For the year|年度|截至)", tail, re.I) and not direct_change and not direct_record and not direct_selection:
                 continue
             if value_range and not any(a <= origin[0] < origin[1] <= value_range[0] < value_range[1] <= b
@@ -687,6 +763,21 @@ def _role_evidence(entry, facts, *, materials=()):
                 bounds = _range(entry, header.get('source', {}))
                 if header.get('role') == 'column_group' and bounds and entry['text'][slice(*bounds)] == header.get('text'):
                     evidence.append({'span': list(bounds), 'requirement': fact['id'], 'role': 'printed_field_domain'})
+        if fact.get('rule_id') == 'printed_attribute_and_independent_field_sequence' and period_range:
+            from .measurement_evidence import read_measurement_literal, read_unit_token
+
+            raw = fact.get('raw_value', '')
+            raw_range = _range(entry, fact.get('source', {}))
+            unit_range = _range(entry, fact.get('qualifier_sources', {}).get('unit', {}))
+            if raw_range and unit_range and entry['text'][slice(*raw_range)] == raw:
+                local = read_measurement_literal(raw, fact['source'])
+                declared = read_unit_token(entry['text'][slice(*unit_range)])
+                symbol = local.get('currency_symbol')
+                if (symbol and symbol == declared.get('currency_symbol') and local['unit'] == symbol
+                        and local['value'] == fact['value'] and _range(entry, local['sources']['value']) == value_range
+                        and declared['unit'] == fact['qualifiers'].get('unit') and unit_range[1] <= raw_range[0]):
+                    evidence.append({'span': list(_range(entry, local['sources']['currency_symbol'])),
+                                     'requirement': fact['id'], 'role': 'repeated_column_currency_symbol'})
         # Qualifier sources are checked by the graph's literal/operator guard;
         # they cover only their explicitly bound spans, not the fact's source.
         qualifier_evidence = copy.deepcopy(fact.get("qualifier_sources", {}))
@@ -767,13 +858,11 @@ def validate_relation_binding(obligation, fact, relation):
         if name in endpoint and endpoint[name] != fact.get(name, {} if name in {"qualifiers", "identity_facets"} else [] if name == "scope" else None):
             conflicts.append({"dimension": "right_" + name, "required": fact.get(name), "actual": endpoint[name]})
     if "scope" in endpoint:
-        from .business_correspondence import logical_context
-
         # Row groups are the same explicit context whether stored under scope
         # or identity_facets. Use the owning shared position contract.
-        if logical_context(endpoint, lambda value: value) != logical_context(fact, lambda value: value):
-            conflicts.append({"dimension": "right_scope", "required": logical_context(fact, lambda value: value),
-                              "actual": logical_context(endpoint, lambda value: value)})
+        if declared_group_context(endpoint) != declared_group_context(fact):
+            conflicts.append({"dimension": "right_scope", "required": declared_group_context(fact),
+                              "actual": declared_group_context(endpoint)})
     else:
         missing.append("right_scope")
     # Graph normalization may add implicit positive polarity/assertion context
@@ -1245,7 +1334,7 @@ def _toc_source_bindings(inventory, graph):
             if page_first:
                 if attribute is not None or fact.get('attribute_source') is not None:
                     continue
-            elif literal[:a].strip() or literal[q:].strip() or b > p:
+            elif literal[:a].strip() or literal[q:].strip() not in {'', '。', '.'} or b > p:
                 continue
             elif attribute is not None:
                 c, d = attribute[1]
@@ -1263,10 +1352,11 @@ def _toc_source_bindings(inventory, graph):
                     valid = False
                     break
                 parent = originals[0]
-                # A page-first parent is itself a navigation entry: its title
-                # has an independent local source, while its page is not part
-                # of the child's identity. Validate the printed slot syntax.
+                # A parent can be an entry itself. Its page is independent
+                # of the title used to locate each child.
                 match = re.fullmatch(r'(?:\d+(?:[-–]\d+)?|[ivxlcdmIVXLCDM]+)[ \t]+(.+)', parent['text'])
+                if not match:
+                    match = re.fullmatch(r'\s*([^:：]+?)\s*[:：]\s*(?:(?:[A-Za-z]+[-–])?\d+(?:[-–]\d+)?|[ivxlcdmIVXLCDM]+)[.。]?\s*', parent['text'])
                 parents.append((parent, match.span(1)) if match else whole(parent))
             if not valid:
                 continue
@@ -1342,10 +1432,190 @@ def toc_schema_control(entry, projected):
     return None
 
 
-def _structural_evidence(entry, graph, bound_relations):
+def _numbered_caption_field(entry, span, graph):
+    """Prove a printed identifier/title binding inside one caption's existing layout vote."""
+    if entry['source_kind'] != 'image_caption' or span != (0, len(entry['text'])):
+        return []
+    match = re.fullmatch(r'\s*((?:图|圖|Fig\.?|Figure)\s*\d+(?:[.\-]\d+)*[a-z]?)\s*[:：]\s*(\S.*?)\s*',
+                         entry['text'], re.I)
+    if not match:
+        return []
+    scope = [h['text'] for h in entry['heading_scope']]
+    identity = {'role': 'image_caption', 'caption': entry['text']}
+    edges = [e for e in graph['relations'] if e['type'] == 'prose_heading_membership'
+             and _range(entry, e['source']) == span and e['left'] == scope
+             and e['right'] == {'identity': identity, 'scope': scope}]
+    if len(edges) != 1:
+        return []
+    return [{'span': list(span), 'role': 'numbered_caption_identifier_and_title', 'relations': [edges[0]['id']],
+             'identifier': match[1], 'identifier_source': _origin(entry['source'], *match.span(1)),
+             'title': match[2], 'title_source': _origin(entry['source'], *match.span(2))}]
+
+
+def _dated_field_bindings(entry, facts, bound_relations):
+    """Verify the printed heading and value of every dated field before treating its words as structural."""
+    from .field_sequence_requirements import _PRINTED_MISSING, printed_field_spans, read_field_sequence_requirements
+    from .measurement_evidence import read_measurement_literal
+
+    text, origin = entry['text'], entry['source']
+    local = [f for f in facts if f.get('rule_id') == 'printed_attribute_and_independent_field_sequence'
+             and _range(entry, f.get('value_source'))]
+    if not local:
+        return []
+    parsed = read_field_sequence_requirements(text, origin)
+    fields = parsed['facts']
+    parts = printed_field_spans(text)
+    unit_atom = next((a for a in parsed['text_atoms'] if a['role'] == 'unit_declaration'), None)
+    first_field = 2 if unit_atom else 1
+    if (parsed['blockers'] or not parsed['text_projection_complete'] or len(parts) != first_field + len(local)
+            or len(fields) != len(local) or not any(f['qualifiers'].get('period') for f in fields)):
+        return []
+    by_span = {_range(entry, f['value_source']): f for f in local}
+    proof = []
+    for (a, _), declared, stop in zip(parts[first_field:], fields, [p[0] for p in parts[first_field + 1:]] + [len(text)], strict=True):
+        f = by_span.get(_range(entry, declared['value_source']))
+        if not f or any(f.get(k) != declared.get(k) for k in ('attribute', 'attribute_source', 'value', 'value_source')):
+            return []
+        if (declared.get('subject') and any(f.get(k) != declared.get(k) for k in ('subject', 'subject_source'))
+                or not read_measurement_literal(declared['value'])['matched']
+                and declared['value'].strip('。. ') not in _PRINTED_MISSING | {'N/A'}):
+            return []
+        edges = bound_relations(f)
+        bindings = [e for e in edges if e['type'] == 'field_binding' and e['right'].get('attribute') == f['attribute']
+                    and e['right'].get('subject') == f.get('subject') and e['right'].get('qualifiers') == f['qualifiers']]
+        if len(bindings) != 1 or any(
+                f['qualifiers'].get(k) != val or f.get('qualifier_sources', {}).get(k) != declared['qualifier_sources'][k]
+                or not any(e['type'] == 'qualifier_scope' and e['left'] == {'type': k, 'text': val} for e in edges)
+                for k, val in declared['qualifiers'].items()):
+            return []
+        proof.append({'span': [a, stop], 'role': 'printed_dated_field', 'requirement': f['id'],
+                      'relations': [e['id'] for e in bindings]})
+    if unit_atom and not all(f.get('qualifier_sources', {}).get('unit') and
+            (u := _range(entry, f['qualifier_sources']['unit'])) and unit_atom['span'][0] <= u[0] < u[1] <= unit_atom['span'][1]
+            for f in fields):
+        return []
+    return [*proof, *[{**p, 'span': [parts[0][0], parts[first_field][0]]} for p in proof]]
+
+
+def _nested_period_binding(entry, facts, bound_relations):
+    """A dated list value can use the actual enclosing item as its metric."""
+    from .period_evidence import full_period_column
+
+    parents = entry.get('declared_parent_sources', [])
+    if not parents or entry['source_kind'] != 'item':
+        return []
+    text, parent = entry['text'], parents[-1]
+    pair = re.fullmatch(r'\s*(?P<period>[^:：]+?)\s*[:：]\s*(?P<value>[-+−]?[\d,]+(?:\.\d+)?)\s*[。.]?\s*', text)
+    if not pair or not full_period_column(pair['period']):
+        return []
+    local = [f for f in facts if f.get('kind') == 'fact' and f.get('attribute') == parent['text']
+             and _range(entry, f.get('value_source')) == pair.span('value') and f.get('value') == pair['value']]
+    if len(local) != 1:
+        return []
+    f, = local
+    label = f.get('attribute_source', {})
+    period = f.get('qualifier_sources', {}).get('period', {})
+    if (not _same_source(label, parent['source']) or label.get('text_span') != [0, len(parent['text'])]
+            or f['qualifiers'].get('period') != pair['period'] or _range(entry, period) != pair.span('period')):
+        return []
+    links = _qualified_field_edges(f, bound_relations)
+    if not links:
+        return []
+    return [{'span': [0, len(text)], 'role': 'printed_dated_field', 'requirement': f['id'],
+             'relations': links, 'parent_source': label, 'period_source': period, 'value_source': f['value_source']}]
+
+
+def _qualified_field_edges(fact, bound_relations):
+    edges = bound_relations(fact)
+    bindings = [e for e in edges if e['type'] == 'field_binding'
+                and all(e['right'].get(k) == fact[k] for k in ('subject', 'attribute', 'qualifiers'))]
+    if len(bindings) != 1:
+        return []
+    binding, = bindings
+    links = [binding['id']]
+    for key, value in fact['qualifiers'].items():
+        origin = fact.get('qualifier_sources', {}).get(key) or fact.get('qualifier_provenance', {}).get(key, {}).get('source')
+        qualified = [e for e in edges if e['type'] == 'qualifier_scope' and e['left'] == {'type': key, 'text': value}
+                     and e['right'] == binding['right'] and origin and _same_source(e['source'], origin)
+                     and e['source'].get('text_span') == origin.get('text_span')]
+        if len(qualified) != 1:
+            return []
+        links.append(qualified[0]['id'])
+    return links
+
+
+def _qualified_scalar_binding(entry, facts, bound_relations):
+    from .measurement_evidence import read_measurement_label, read_measurement_literal
+
+    text = entry['text']
+    pair = re.fullmatch(r'(?P<header>[^:：;；。\n]+?)\s*[:：]\s*(?P<value>[^:：;；。\n]+?)[。.]?\s*', text)
+    if not pair or entry['source_kind'] != 'item':
+        return []
+    header = read_measurement_label(pair['header'], _origin(entry['source'], *pair.span('header')), scalar_field=True)
+    if not header['matched']:
+        return []
+    amount = read_measurement_literal(pair['value'], _origin(entry['source'], *pair.span('value')))
+    if not amount['matched'] or amount['unit']:
+        return []
+    for fact in facts:
+        if fact.get('kind') != 'fact' or fact.get('value') != amount['value'] or fact.get('attribute') != header['label']:
+            continue
+        label = fact.get('attribute_source') or {}
+        value = fact.get('value_source') or {}
+        unit = fact.get('qualifier_provenance', {}).get('unit', {}).get('source', {})
+        if (fact['qualifiers'].get('unit') == header['unit']
+                and all(_same_source(proof, original) and proof.get('text_span') == original['text_span']
+                        for proof, original in ((label, header['sources']['label']), (value, amount['sources']['value']),
+                                                (unit, header['sources']['unit'])))):
+            links = _qualified_field_edges(fact, bound_relations)
+            if links:
+                return [{'span': [0, len(text)], 'role': 'bound_qualified_scalar', 'requirement': fact['id'], 'relations': links}]
+    return []
+
+
+def _structural_evidence(entry, graph, bound_relations, selection):
     """Explain finite printed syntax only when its graph bindings still exist."""
     text, source = entry["text"], entry["source"]
-    evidence = []
+    evidence = _dated_field_bindings(entry, graph['nodes'], bound_relations)
+    evidence.extend(_nested_period_binding(entry, graph['nodes'], bound_relations))
+    evidence.extend(_qualified_scalar_binding(entry, graph['nodes'], bound_relations))
+    from .field_sequence_requirements import bound_numbered_definitions
+
+    definitions = bound_numbered_definitions(text, source, graph['nodes'])
+    links = [_qualified_field_edges(f, bound_relations) for f in definitions]
+    if definitions and all(links):
+        evidence.extend({'span': [0, len(text)], 'role': 'bound_numbered_definition', 'requirement': f['id'],
+                         'relations': own} for f, own in zip(definitions, links, strict=True))
+    if text.count('=') >= 2 and re.match(r'(?:Notes?|Glossary|Definitions?|释义|釋義|注释|註釋)\s*[:：]', text, re.I):
+        from .source_requirements import bound_glossary_field, plan_mixed_source
+
+        plan = plan_mixed_source(text, source)
+        if plan and plan['rule_id'] == 'explicit_glossary_note':
+            offset = source.get('text_span', [0])[0]
+            for index, part in enumerate(plan['fragments']):
+                if part['syntax'] != 'glossary_definition':
+                    continue
+                field = bound_glossary_field(part, graph['nodes'])
+                if field and (field_edges := _qualified_field_edges(field, bound_relations)):
+                    a, b = part['source']['text_span']
+                    evidence.append({'span': [0 if index == 1 else a-offset, b-offset], 'role': 'bound_glossary_definition',
+                                     'requirement': field['id'], 'relations': field_edges})
+    for fact in graph['nodes']:
+        if fact.get('rule_id') != 'printed_polar_question' or not _same_source(source, fact.get('source', {})):
+            continue
+        origin = _range(entry, fact.get('attribute_source'))
+        if not origin or text[slice(*origin)] != fact['attribute']:
+            continue
+        choices = fact.get('role_basis', {}).get('choices', [])
+        if (len(choices) == 2 and {v['text'] for v in choices} == {'是', '否'}
+                and all((a := _range(entry, v['mark_source'])) and text[slice(*a)] == v['mark']
+                        and (b := _range(entry, v['source'])) and text[slice(*b)] == v['text'] and a[1] <= b[0] for v in choices)
+                and [v['source'] for v in choices if v['mark'] in '√✓☑'] == [fact['value_source']]):
+            edges = [e['id'] for e in bound_relations(fact) if e['type'] == 'field_binding'
+                     and e['right'].get('attribute') == fact['attribute'] and e['left'].get('value', fact['value']) == fact['value']]
+            if len(edges) == 1:
+                evidence.append({'span': [origin[0], len(text)], 'role': 'printed_question_and_checked_answer',
+                                 'requirement': fact['id'], 'relations': edges})
     # The entire printed key of a closed scalar record is a literal role.
     # Words such as AND or a terminal participle in that key are not separate
     # sentence operators. Require the original delimiter/value and an actual
@@ -1353,11 +1623,78 @@ def _structural_evidence(entry, graph, bound_relations):
     from .measurement_evidence import read_measurement_literal
     from .source_requirements import _ASSERTED_LABEL
 
+    if entry['source_kind'] == 'image_caption' and (not _PREDICATE.search(_syntax_mask(text)) or legal_name_label(text)):
+        scope = [h['text'] for h in entry['heading_scope']]
+        right = {'identity': {'role': 'image_caption', 'caption': text}, 'scope': scope}
+        edges = [e['id'] for e in graph['relations'] if e['type'] == 'prose_heading_membership'
+                 and e['left'] == scope and e['right'] == right and _range(entry, e['source']) == (0, len(text))]
+        if edges and legal_name_label(text):
+            evidence.append({'span': [0, len(text)], 'role': 'source_bound_caption_name', 'relations': edges})
+        for token in re.finditer(r'\b(?:and|or)\b|以及', text, re.I):
+            if edges and not re.search(r'\b(?:is|are|was|were|must|may|will|shall|if|not)\b|如果|必须|不得', text, re.I):
+                evidence.append({'span': list(token.span()), 'role': 'bound_caption_text', 'relations': edges})
     for fact in graph['nodes']:
         if fact.get('predicate') or fact.get('logic'):
             continue
+        rows, columns = fact.get('row_evidence', []), fact.get('header_evidence', [])
+        if (fact.get('column_path') and len(columns) > 1 and all(c.get('role') == 'column_header' for c in columns)
+                and rows and fact.get('row_path') == [r['text'] for r in rows]
+                and fact.get('subject') == rows[-1]['text'] and fact['column_path'] == [c['text'] for c in columns]):
+            from .measurement_evidence import read_measurement_label
+
+            header = read_measurement_label(columns[-1]['text'], columns[-1]['source'])
+            value = _range(entry, fact.get('value_source', {}))
+            paths = [(node, _range(entry, node['source'])) for node in [*rows, *columns]]
+            edges = [e['id'] for e in bound_relations(fact) if e['type'] == 'field_binding'
+                     and e.get('binding_evidence', {}).get('rows') == rows
+                     and e.get('binding_evidence', {}).get('headers') == columns]
+            if (edges and value and text[slice(*value)] == fact['value'] and header['matched']
+                    and header['sources']['unit'] == fact.get('qualifier_sources', {}).get('unit')
+                    and fact['attribute'] == ' / '.join([*(c['text'] for c in columns[:-1]), header['label']])
+                    and all(span and text[slice(*span)] == node['text'] for node, span in paths)):
+                for span in [*(bounds for _, bounds in paths), value]:
+                    evidence.append({'span': list(span), 'role': 'bound_measured_header_path',
+                                     'requirement': fact['id'], 'relations': edges})
+        subject = fact.get('subject_source')
+        title = _range(entry, subject or {})
+        if (fact.get('role') == 'metric' and title and text[slice(*title)] == fact.get('subject')
+                and _range(entry, fact.get('value_source', {}))):
+            words = list(re.finditer(r'\b(?:and|or)\b|以及', fact['subject'], re.I))
+            if words:
+                dated = [f for f in graph['nodes'] if f.get('attribute_source') == subject
+                         and f.get('attribute') == fact['subject'] and isinstance(f.get('role_basis'), dict)
+                         and f['role_basis'].get('period_selector') and _range(entry, f.get('value_source', {}))]
+                if len({f['qualifiers']['period'] for f in dated}) >= 2:
+                    bindings = [[edge['id'] for edge in bound_relations(f) if edge['type'] == 'field_binding'
+                                 and edge.get('fact_id') == f['id']] for f in [fact, *dated]]
+                    if all(len(links) == 1 for links in bindings):
+                        for word in words:
+                            evidence.append({'span': [title[0] + word.start(), title[0] + word.end()],
+                                'role': 'bound_series_metric_title', 'requirement': fact['id'],
+                                'relations': [links[0] for links in bindings]})
+        if fact.get('role') == 'metric' and (condition := fact.get('qualifiers', {}).get('condition')):
+            condition_source = fact.get('qualifier_sources', {}).get('condition', {})
+            bounds = _range(entry, condition_source)
+            links = [e['id'] for e in bound_relations(fact) if e['type'] == 'field_binding'
+                     and e['right'].get('qualifiers', {}).get('condition') == condition]
+            scopes = [e['id'] for e in graph['relations'] if e.get('fact_id') == fact['id']
+                      and e['type'] == 'qualifier_scope' and e['left'] == {'type': 'condition', 'text': condition}
+                      and e['source'] == condition_source]
+            if bounds and text[slice(*bounds)] == condition and links and scopes:
+                evidence.append({'span': list(bounds), 'role': 'bound_record_condition',
+                                 'requirement': fact['id'], 'relations': links + scopes})
         label = _range(entry, fact.get('attribute_source', {}))
         value = _range(entry, fact.get('value_source', {}))
+        axis = fact.get('record_axis', {})
+        if (axis.get('role') in {'identifier', 'category'} and label and value
+                and re.fullmatch(r'[\u3400-\u9fff]{1,15}名[称稱]', fact['attribute'])
+                and text[slice(*label)] == fact['attribute'] and text[slice(*value)] == fact['value']
+                and legal_name_label(fact['value']) and re.fullmatch(r'\s*[:：]\s*', text[label[1]:value[0]])):
+            bindings = [e['id'] for e in bound_relations(fact) if e['type'] == 'field_binding'
+                        and e.get('fact_id') == fact['id'] and e.get('binding_evidence', {}).get('record_axis') == axis]
+            if len(bindings) == 1:
+                evidence.append({'span': [label[0], value[1]], 'role': 'bound_named_party_field',
+                                 'value_span': list(value), 'requirement': fact['id'], 'relations': bindings})
         if (not label or not value or label[0] != 0 or label[1] > value[0]
                 or text[slice(*label)] != fact.get('attribute')
                 or text[slice(*value)] != fact.get('value')
@@ -1366,6 +1703,42 @@ def _structural_evidence(entry, graph, bound_relations):
                 or text[value[1]:].strip(' .。')):
             continue
         literal = text[slice(*value)].rstrip('.。')
+        if (fact.get('role') == 'identity' and fact.get('rule_id') == 'explicit_printed_entity_role'
+                and re.fullmatch(r'[^；;:：，,。！？!?]+(?:公司|[银銀]行|事[务務]所)', literal)):
+            bindings = [e['id'] for e in bound_relations(fact) if e['type'] == 'field_binding'
+                        and e['right'].get('attribute') == fact['attribute'] and e.get('fact_id') == fact['id']]
+            if len(bindings) == 1:
+                evidence.append({'span': [label[0], value[1]], 'role': 'bound_named_party_field',
+                                 'value_span': list(value), 'requirement': fact['id'], 'relations': bindings})
+        if (entry['source_kind'] == 'item' and fact.get('record_id') and fact.get('subject')
+                and re.fullmatch(r'经营范围|經營範圍|业务范围|業務範圍|business scope|scope of activities',
+                                 fact['attribute'], re.I)
+                and _PREDICATE.fullmatch(literal)):
+            targets = selection['targets']
+            target = next((t for t in targets if t['id'] == entry['target_id']), {})
+            band = target.get('list_span')
+            identities = [node for node in graph['nodes'] if node.get('role') == 'identity'
+                          and node.get('record_id') == fact['record_id'] and node.get('value') == fact['subject']
+                          and node.get('scope') == fact.get('scope')]
+            for identity in identities:
+                name = next((t for t in targets if t['kind'] == 'item' and band and t.get('list_span') == band
+                    and t.get('parents') == target.get('parents') and t.get('context') == target.get('context')
+                    and _same_source(t['reference'], identity.get('value_source', {}))
+                    and t['reference']['lines'][1] < target['reference']['lines'][0]), None)
+                if name is None:
+                    continue
+                a, b = identity['value_source']['text_span']
+                edges = [edge['id'] for node in (identity, fact) for edge in bound_relations(node)
+                         if edge['type'] == 'field_binding' and edge.get('fact_id') == node['id']]
+                if name['text'][a:b] == fact['subject'] and len(edges) == 2:
+                    evidence.append({'span': [label[0], value[1]], 'role': 'bound_entity_activity_field',
+                        'requirement': fact['id'], 'identity_source': identity['value_source'], 'relations': edges})
+        if any(_TOC_DIRECTORY.fullmatch(h['text']) for h in entry['heading_scope'][-1:]) and re.fullmatch(r'\d+', literal):
+            edges = [e['id'] for e in bound_relations(fact) if e['type'] == 'field_binding']
+            for title in re.finditer(r'《[^《》]+》', text[slice(*label)]):
+                if edges:
+                    evidence.append({'span': list(title.span()), 'role': 'bound_directory_title',
+                                     'requirement': fact['id'], 'relations': edges})
         predicate_hits = list(_PREDICATE.finditer(_syntax_mask(text[slice(*label)])))
         if predicate_hits and (len(predicate_hits) != 1 or predicate_hits[0].end() != label[1]
                                or not predicate_hits[0][0].casefold().endswith('ed')):
@@ -1607,7 +1980,7 @@ def _text_syntax_evidence(entry):
     if emphasis and emphasis['open'] == emphasis['close']:
         evidence.extend({'span': list(emphasis.span(key)), 'role': 'balanced_field_label_emphasis'} for key in ('open', 'close'))
     if _DECLARATION.fullmatch(text.strip()):
-        label = re.search(r"(?:Units?|Currency|Period|Year|(?:金[額额])?(?:单位|單位)|币种|幣種|期间|期間|年度)\s*[:：=]", text, re.I)
+        label = re.search(r"(?:Units?|Currency|Period|Year|(?:金[額额]|[货貨][币幣])?(?:单位|單位)|币种|幣種|期间|期間|年度)\s*[:：=]", text, re.I)
         if label:
             evidence.append({"span": list(label.span()), "role": "printed_qualifier_declaration_key"})
     if re.fullmatch(r"(?:Note|Notes|附注|附註|注)\s*[:：]", text.strip(), re.I):
@@ -1717,8 +2090,9 @@ def _compact_source_bindings(inventory, graph, bound_relations):
         for index, column in enumerate(columns):
             bounds = _range(own, column.get("source", {}))
             label = column.get("attribute", "")
-            patterns = {"amount": r"金[額额]|Amount", "share": r"[佔占][^、，,;；。\n（）()]*?比|Share|Ratio|Percentage|比例",
-                        "change": r"(?:金[額额]|[佔占][^、，,;；。\n（）()]*?比重?)(?:同比|按年)(?:[變变][動动]|[變变]化|增[減减])|(?:Amount\s+)?(?:YoY|year.on.year)(?:\s+change)?"}
+            patterns = {"amount": r"金[額额]|Amount", "share": r"[佔占][^、，,;；。\n（）()]*?比|Share|Ratio|Percentage|比例|毛利率",
+                        "change": r"(?:金[額额]|[佔占][^、，,;；。\n（）()]*?比重?)(?:同比|按年)(?:[變变][動动]|[變变]化|增[減减])|"
+                                  r"(?:(?:同比|按年)金[額额]|毛利率)[變变][動动]|(?:Amount\s+)?(?:YoY|year.on.year)(?:\s+change)?"}
             if (not bounds or bounds[0] < previous or column.get("id") != f"column:{index}"
                     or text[slice(*bounds)] != label or not re.fullmatch(patterns.get(column.get("kind"), r"(?!)"), label, re.I)):
                 valid = False
@@ -1844,11 +2218,18 @@ def _compact_source_bindings(inventory, graph, bound_relations):
                         slots.append((c, (left, right)))
             if not any(c["id"] == column["id"] and span == value for c, span in slots):
                 continue
-            printed = read_measurement_literal(raw[slice(*value)], fact["source"])
-            if not printed["matched"] or printed["value"] != fact["value"]:
-                continue
             required = dict(schema.get("qualifiers", {}))
             origins = dict(schema.get("qualifier_sources", {}))
+            start, stop = value
+            direction = re.match(r'(上升|下降)\s*(?=[0-9])', raw[start:stop]) if column["kind"] == "change" else None
+            if direction:
+                required['change_direction'] = 'increase' if direction[1] == '上升' else 'decrease'
+                origins['change_direction'] = _origin(row['source'], start, start + direction.end(1))
+                start += direction.end()
+            printed = read_measurement_literal(raw[start:stop], _origin(row['source'], start, stop))
+            if (not printed["matched"] or printed["value"] != fact["value"]
+                    or _range(row, fact.get('value_source', {})) != _range(row, printed['sources']['value'])):
+                continue
             if column["kind"] == "change":
                 for key, period in zip(("to_period", "from_period"), schema["periods"], strict=True):
                     required[key] = period
@@ -1869,7 +2250,7 @@ def _compact_source_bindings(inventory, graph, bound_relations):
                    for k, v in required.items()):
                 continue
             if any(k in fact.get("qualifiers", {}) and k not in required for k in
-                   ("unit", "currency", "period", "period_basis", "from_period", "to_period")):
+                   ("unit", "currency", "period", "period_basis", "from_period", "to_period", "change_direction")):
                 continue
             covered_columns.add(column["id"])
             proof = {"span": list(value), "role": "source_bound_compact_value", "requirement": fact["id"],
@@ -1887,7 +2268,7 @@ def _compact_source_bindings(inventory, graph, bound_relations):
     return result
 
 
-def audit_source_obligations(inventory: dict[str, Any], graph: dict[str, Any]) -> dict[str, Any]:
+def audit_source_obligations(inventory: dict[str, Any], graph: dict[str, Any], *, literal_only=False) -> dict[str, Any]:
     """Explain each independent obligation or retain precise pending evidence."""
     sources = {entry["id"]: entry for entry in inventory["sources"]}
     nodes = {node["id"]: node for node in graph["nodes"]}
@@ -1941,6 +2322,8 @@ def audit_source_obligations(inventory: dict[str, Any], graph: dict[str, Any]) -
 
     rows = []
     for obligation in inventory["obligations"]:
+        if literal_only and obligation['kind'] != 'text':
+            continue
         status, proof, reason = "pending", [], "source_obligation_has_no_independent_explanation"
         entry = sources.get(obligation["source_id"])
         if obligation["kind"] == "authorization_dependency":
@@ -1997,18 +2380,36 @@ def audit_source_obligations(inventory: dict[str, Any], graph: dict[str, Any]) -
                         role_cache[entry["id"]].append({"span": list(_range(entry, attachment["source"])),
                             "requirement": binding["requirement"], "relation": binding["relation"],
                             "role": "source_bound_infinitival_marker"})
-                structural_cache[entry["id"]] = [*_structural_evidence(entry, graph, bound_relations),
+                structural_cache[entry["id"]] = [*_structural_evidence(entry, graph, bound_relations, inventory['selection']),
                                                   *toc_bindings.get(entry["id"], []),
                                                   *compact_bindings.get(entry["id"], [])]
             role_evidence = role_cache[entry["id"]]
             structural = structural_cache[entry["id"]]
+            if obligation['kind'] in {'semantic_content', 'relation'} and obligation.get('binding_role') in {
+                    None, 'field_binding', 'semantic_binding'}:
+                owned = [p for p in structural if p['role'] in {'printed_dated_field', 'bound_named_party_field', 'bound_qualified_scalar', 'bound_numbered_definition', 'bound_glossary_definition'}
+                         and max(p['span'][0], span[0]) < min(p['span'][1], span[1])]
+                if owned and not _residue(entry['text'], span, owned):
+                    rows.append({'obligation_id': obligation['id'], 'status': 'explained', 'layers': obligation['layers'],
+                        'interpretation_rule': obligation['interpretation_rule'], 'source_basis': obligation['source_basis'],
+                        'reason': ('printed_party_role_owns_its_complete_name' if owned[0]['role'] == 'bound_named_party_field'
+                                   else 'printed_context_and_numbered_key_own_each_definition' if owned[0]['role'] in {'bound_numbered_definition', 'bound_glossary_definition'}
+                                   else 'printed_row_and_dated_column_own_the_exact_field'), 'evidence': owned,
+                        'unexplained_character_positions': []})
+                    continue
             navigation_labels = [item for item in toc_bindings.get(entry['id'], [])
                 if any(a <= span[0] < span[1] <= b for a, b in item.get('literal_role_spans', []))]
+            word_roles = {'bound_directory_title', 'bound_caption_text', 'bound_record_condition', 'bound_series_metric_title',
+                          'bound_entity_activity_field', 'bound_glossary_definition'}
+            navigation_labels += [item for item in structural if item['role'] in word_roles
+                                  and item['span'][0] <= span[0] < span[1] <= item['span'][1]]
             if navigation_labels and (obligation['kind'] == 'qualifier' or obligation['kind'] == 'relation'
                     and obligation.get('binding_role') in {None, 'attachment', 'prepositional_attachment'}):
                 rows.append({'obligation_id': obligation['id'], 'status': 'explained', 'layers': obligation['layers'],
                     'interpretation_rule': obligation['interpretation_rule'],
-                    'reason': 'printed_navigation_title_or_parent_is_its_bound_literal_role',
+                    'reason': ('printed_word_has_source_bound_structural_role'
+                               if navigation_labels[0]['role'] in word_roles
+                               else 'printed_navigation_title_or_parent_is_its_bound_literal_role'),
                     'source_basis': obligation['source_basis'], 'evidence': navigation_labels,
                     'unexplained_character_positions': []})
                 continue
@@ -2042,7 +2443,10 @@ def audit_source_obligations(inventory: dict[str, Any], graph: dict[str, Any]) -
                     owners = [fact for fact in facts if _range(entry, fact.get('value_source', {})) is not None]
                     complete = owners and all(fact.get('qualifiers', {}).get('parent_metric') == parent['text']
                         and fact.get('qualifier_sources', {}).get('parent_metric') == parent['source']
-                        and fact.get('identity_facets', {}).get('group') == parent['text']
+                        and (fact.get('identity_facets', {}).get('group') == parent['text']
+                             or isinstance(fact.get('identity_facets', {}).get('group'), list)
+                             and fact['identity_facets']['group'] == [r['text'] for r in fact.get('row_evidence', []) if r.get('role') == 'row_group']
+                             and fact['identity_facets']['group'][-1:] == [parent['text']])
                         and any(edge.get('type') == 'qualifier_scope' and edge.get('left', {}).get('type') == 'parent_metric'
                                 for edge in bound_relations(fact)) for fact in owners)
                     if complete:
@@ -2302,7 +2706,7 @@ def audit_source_obligations(inventory: dict[str, Any], graph: dict[str, Any]) -
                     if bound and predicate is None and isinstance(role_basis, dict) and role_basis.get('period_selector'):
                         label = _range(entry, fact.get('attribute_source', {}))
                         if (label and label[0] <= span[0] < span[1] <= label[1]
-                                and re.match(r'\s*[:：]', entry['text'][label[1]:])
+                                and _ends_field_label(entry, label[1], fact)
                                 and any(item['span'][0] <= span[0] < span[1] <= item['span'][1]
                                         and item.get('role') == 'attribute' for item in scalar_proof)):
                             proof.append({'requirement': fact['id'], 'role': 'calendar_series_nominal_metric',
@@ -2313,7 +2717,7 @@ def audit_source_obligations(inventory: dict[str, Any], graph: dict[str, Any]) -
                             companions = companion_groups[json.dumps(fact.get('subject_source'), sort_keys=True)]
                             positional = isinstance(role_basis, dict) and role_basis.get('period_selector')
                             if (label and label[0] <= span[0] < span[1] <= label[1]
-                                    and re.match(r'\s*[:：]', entry['text'][label[1]:])
+                                    and _ends_field_label(entry, label[1], fact)
                                     and (positional or len({o['attribute'] for o in companions}) >= 2)
                                     and any(item.get('requirement') == fact['id'] and item.get('role') == role
                                             and item['span'][0] <= span[0] < span[1] <= item['span'][1] for item in scalar_proof)):
@@ -2330,6 +2734,14 @@ def audit_source_obligations(inventory: dict[str, Any], graph: dict[str, Any]) -
                                       "relations": [edge.get('id', f'operand-edge:{relations.index(edge)}') for edge in bound]})
                     if obligation.get("binding_role") == "field_binding":
                         labels = _ranges(entry, fact.get("attribute_source", {}))
+                        # A dated sibling prints its period as the local key.
+                        # Its metric name stays on the containing record.
+                        selector = fact.get('role_basis', {})
+                        selector = selector.get('period_selector') if isinstance(selector, dict) else None
+                        if selector and selector['text'] == fact.get('qualifiers', {}).get('period'):
+                            for a, b in _ranges(entry, selector['source']):
+                                if entry['text'][a:b] == selector['text'] and span[0] <= a and not entry['text'][span[0]:a].strip():
+                                    labels.append((a, b))
                         if fact.get("attribute") in entry["parents"]:
                             labels.extend(_ranges(entry, fact.get("subject_source", {})))
                         values = _ranges(entry, fact.get("value_source", {}))
@@ -2373,13 +2785,18 @@ def audit_source_obligations(inventory: dict[str, Any], graph: dict[str, Any]) -
                         item["role"] == "source_bound_toc_protocol" for item in structural):
                     proof.extend(structural)
                 if not proof and obligation.get('binding_role') == 'field_binding':
+                    paths = [item for item in structural if item['role'] == 'bound_measured_header_path']
+                    if paths and not _residue(entry['text'], span, paths):
+                        proof.extend(item for item in paths if max(item['span'][0], span[0]) < min(item['span'][1], span[1]))
                     proof.extend(item for item in structural if item['role'] == 'source_bound_caption_and_unit_scope'
                                  and item['span'][0] <= span[0] and span[1] <= item['span'][1])
+                    if not proof:
+                        proof.extend(_numbered_caption_field(entry, span, graph))
                 if (not proof and obligation.get("binding_role") in {None, "field_binding", "semantic_binding"}
                         and compact_bindings.get(entry["id"]) and not _residue(entry["text"], span, compact_bindings[entry["id"]])):
                     proof.extend(compact_bindings[entry["id"]])
                 if not proof and obligation.get('binding_role') is None:
-                    proof.extend(item for item in structural if item['role'] in {'source_bound_printed_field_owner', 'source_bound_basis_nominal_action',
+                    proof.extend(item for item in structural if item['role'] in {'source_bound_printed_field_owner', 'source_bound_basis_nominal_action', 'source_bound_caption_name',
                                                                                'source_bound_atomic_scalar_key'}
                                  and item['span'][0] <= span[0] < span[1] <= item['span'][1])
                 if proof:

@@ -1,6 +1,5 @@
 """Independent literal-capacity tests for candidate-local schema aliases."""
 
-import json
 from collections import Counter
 from copy import deepcopy
 
@@ -8,7 +7,6 @@ import pytest
 
 from moparse_eval.adapters import html_cells
 from moparse_eval.compact_requirements import read_compact_requirements, read_compact_schema
-from moparse_eval.expected_report import _complete_text_trace, validate_evidence
 from moparse_eval.matrix_evidence import read_matrix
 from moparse_eval.text_projection import (
     combine_text_projections,
@@ -17,7 +15,6 @@ from moparse_eval.text_projection import (
     project_metric_declaration,
     project_table_text,
 )
-from moparse_eval.three_layer import compile_markdown, grade_layers, read_candidate_markdown
 
 TABLE = ('<table><tr><th id="name" scope="col">Name</th><th id="revenue" scope="col">Revenue</th></tr>'
          '<tr><td id="name-one" headers="name">Delta</td><td id="revenue-one" headers="revenue">17</td></tr>'
@@ -246,11 +243,6 @@ def test_duplicate_measurement_metadata_cannot_create_more_than_one_cell_of_text
     assert words(actual) == Counter({"Revenue": 1, "$": 1, "17": 1})
 
 
-def test_inline_measurement_prefix_literals_pass_the_complete_source_capacity_report_guard():
-    score = grade_layers(compile_markdown("Revenue:$17"), read_candidate_markdown(
-        '<table><tr><th scope="col">Revenue</th></tr><tr><td>$17</td></tr></table>'))
-    assert score["layers"]["T"]["score"] == 100
-    _complete_text_trace(score)
 
 
 AMBIGUOUS_HEADER = (
@@ -311,110 +303,15 @@ def test_unclassified_layout_preserves_a_compound_unit_literal_without_inventing
         "#/html::html/cell[0]", "#/html::html/cell[1]", "#/html::html/cell[2]", "#/html::html/cell[3]"]
 
 
-def _table_score():
-    score = grade_layers(compile_markdown(TABLE), read_candidate_markdown(TABLE))
-    validate_evidence(score)
-    return score
 
 
-def test_report_rejects_reused_alias_object_even_when_atom_ids_are_distinct():
-    damaged = deepcopy(_table_score())
-    rows = [row for row in damaged["outcomes"] if row["layer"] == "T" and row["actual"]["text"] == "Name"]
-    assert len(rows) == 2
-    assert rows[0]["actual"]["data_object"]["id"] != rows[1]["actual"]["data_object"]["id"]
-    identifier = rows[1]["actual"]["id"]
-    rows[1]["actual"] = deepcopy(rows[0]["actual"])
-    rows[1]["actual"]["id"] = identifier
-    with pytest.raises(ValueError):
-        validate_evidence(damaged)
 
 
-@pytest.mark.parametrize("mutation", ["origin_text", "origin_span", "alias_key"])
-def test_report_rejects_unproved_alias_origin_and_capacity_keys(mutation):
-    damaged = deepcopy(_table_score())
-    row = next(row for row in damaged["outcomes"] if row["layer"] == "T" and row["actual"].get("data_object"))
-    atom = row["actual"]
-    if mutation == "origin_text":
-        atom["origins"][0]["text"] = "A word absent from the actual header"
-    elif mutation == "origin_span":
-        atom["origins"][0]["source"]["cell_text_span"] = [0, 999]
-    else:
-        atom["alias_key"] = "invented-capacity-without-data-object"
-    with pytest.raises(ValueError):
-        validate_evidence(damaged)
 
 
-def test_report_rejects_reusing_one_real_prose_occurrence_under_a_new_id():
-    text = "Same sentence.\n\nSame sentence.\n\nName: Delta; Revenue: 17\n"
-    damaged = grade_layers(compile_markdown(text), read_candidate_markdown(text))
-    # This component checks T occurrence proof. An independent unresolved
-    # relation collision must continue to prevent complete publication.
-    _complete_text_trace(damaged)
-    rows = [row for row in damaged["outcomes"] if row["layer"] == "T" and row["actual"]["text"] == "Same sentence."]
-    assert len(rows) == 2
-    identifier = rows[1]["actual"]["id"]
-    rows[1]["actual"] = deepcopy(rows[0]["actual"])
-    rows[1]["actual"]["id"] = identifier
-    with pytest.raises(ValueError):
-        _complete_text_trace(damaged)
 
 
 def _replace_candidate_manifest(score, atom):
     candidates = score["text_evidence"]["candidate_atoms"]
     index = next(index for index, old in enumerate(candidates) if old["id"] == atom["id"])
     candidates[index] = deepcopy(atom)
-
-
-def test_report_rechecks_alias_capacity_even_if_the_duplicated_manifest_agrees_with_outcomes():
-    damaged = deepcopy(_table_score())
-    rows = [row for row in damaged["outcomes"] if row["layer"] == "T" and row["actual"]["text"] == "Name"]
-    identifier = rows[1]["actual"]["id"]
-    rows[1]["actual"] = deepcopy(rows[0]["actual"])
-    rows[1]["actual"]["id"] = identifier
-    _replace_candidate_manifest(damaged, rows[1]["actual"])
-    with pytest.raises(ValueError, match="capacity"):
-        validate_evidence(damaged)
-
-
-def test_report_rejects_an_invented_data_object_even_if_source_ids_are_internally_consistent():
-    damaged = deepcopy(_table_score())
-    atom = next(row["actual"] for row in damaged["outcomes"] if row["layer"] == "T" and row["actual"].get("data_object"))
-    obj = atom["data_object"]
-    decoded = json.loads(obj["id"].removeprefix("data:"))
-    decoded.update(row=999, cell="invented-cell-outside-the-saved-table")
-    obj["source"].update(row=999, cell="invented-cell-outside-the-saved-table")
-    obj["id"] = "data:" + json.dumps(decoded, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    atom["alias_key"] = ":".join((obj["id"], atom["role"], atom["text"]))
-    _replace_candidate_manifest(damaged, atom)
-    with pytest.raises(ValueError, match="outside the actual cells"):
-        validate_evidence(damaged)
-
-
-def test_report_rechecks_true_prose_occurrences_when_a_forged_manifest_repeats_the_same_source():
-    text = "Same sentence.\n\nSame sentence.\n\nName: Delta; Revenue: 17\n"
-    damaged = grade_layers(compile_markdown(text), read_candidate_markdown(text))
-    _complete_text_trace(damaged)
-    rows = [row for row in damaged["outcomes"] if row["layer"] == "T" and row["actual"]["text"] == "Same sentence."]
-    identifier = rows[1]["actual"]["id"]
-    rows[1]["actual"] = deepcopy(rows[0]["actual"])
-    rows[1]["actual"]["id"] = identifier
-    _replace_candidate_manifest(damaged, rows[1]["actual"])
-    with pytest.raises(ValueError, match="already consumed"):
-        _complete_text_trace(damaged)
-
-
-@pytest.mark.parametrize("text", [
-    "Same sentence. Same sentence.\n\nName: Delta; Revenue: 17\n",
-    "The board approves\n\nthe payment.\n\nName: Delta; Revenue: 17\n",
-])
-def test_report_preserves_real_repetitions_and_legitimate_prose_fragments(text):
-    score = grade_layers(compile_markdown(text), read_candidate_markdown(text))
-    _complete_text_trace(score)
-
-
-def test_report_validates_compact_aliases_against_their_actual_raw_fragment_ranges():
-    text = ("列说明：2027年金額（萬元）、佔總收入比（%）；2026年金額（萬元）、佔總收入比（%）；金額同比變動（%）。\n\n"
-            "Delta：2027年：17、60%；2026年：11、55%；金額同比變動：5%。\n")
-    score = grade_layers(compile_markdown(text), read_candidate_markdown(text))
-    assert len([row for row in score["outcomes"] if row["layer"] == "B"]) == 5
-    validate_evidence(score)

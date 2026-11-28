@@ -19,10 +19,17 @@ CIRCUMSTANCE_MARKERS = {'借助': 'means', '通过': 'means', '随着': 'backgro
                          '由於': 'cause', '因為': 'cause', '是': 'cause', '归因于': 'cause', '歸因於': 'cause',
                          '帶來的': 'cause', '导致': 'cause', '導致': 'cause'}
 _EVENT = re.compile(r'增长|增長|增加|上升|下降|减少|減少|恢复|提升|优化|转型|变动|稳健|发展|建设|建設|变革|流入|流出|加大|投資|投资')
-_QUALIFIER = re.compile(r'保持|逐步|持续|同比')
-_ACTION = re.compile(r'(?P<manner>持续|持續)?(?P<verb>加大|坚持|优化|優化|偿还|償還|购买|購買|取得|分配|发行|發行|募集|注销|註銷|购回|購回|推進|推进|加強|加强|投資|投资)(?P<body>.+)')
+OUTCOME_NOUN = re.compile(r'(?:新的?|高[质質]量|[稳穩]健|可持[续續]|高速|快速)(?:增[长長]|[发發]展|提[升昇]|[转轉]型)')
+_GOVERNED_OUTCOME = re.compile(r'(?:使能|[带帶][动動]|[实實][现現]|推[动動]|促[进進]|支持)' + OUTCOME_NOUN.pattern + r'$')
+_QUALIFIER = re.compile(r'保持|逐步|[稳穩]步|持[续續]|同比')
+_INVEST_NOUN_HEAD = r'者|[规規]模|[额額](?:度)?|收[益入](?:率|[额額])?|[风風][险險]|支出|[费費]用'
+INVEST_ACTION = r'投[资資](?!' + _INVEST_NOUN_HEAD + ')'
+_OPERATION_VERB = (r'加大|坚持|优化|優化|偿还|償還|购买|購買|取得|分配|发行|發行|募集|注销|註銷|购回|購回|推進|推进|加強|加强|'
+                   + INVEST_ACTION)
+_ACTION = re.compile(r'(?P<manner>持续|持續)?(?P<verb>' + _OPERATION_VERB + r')(?P<body>.+)')
 _ACTOR = re.compile(r'本集[团團]|本公司')
-FINANCIAL_NOMINAL = re.compile(r'(?:投資|投资|研究開發|研究开发)(?:支出|費用|费用)|(?:投資|投资)(?:者|公司|基金)|(?:經營|经营)(?:收益|狀況|状况|管理|情況|情况|業績|业绩)')
+FINANCIAL_NOMINAL = re.compile(r'投[资資](?:' + _INVEST_NOUN_HEAD + r'|公司|基金)|研究[开開][发發](?:支出|[费費]用)|'
+                               r'(?:經營|经营)(?:收益|狀況|状况|管理|情況|情况|業績|业绩)')
 NOMINAL_TERM = re.compile(r'信息披露|資訊披露|资讯披露|[會会][計计]核算|業務流程|业务流程|[內内]部控制制度|決策機制|决策机制|[稅税]金及附加')
 CJK_TITLE = re.compile(r'《[^《》]+》')
 
@@ -365,6 +372,9 @@ def nominal(reader, start, end):
         return {'kind': 'cjk_nominal', 'head': reader.text[head_start:end], 'head_span': [head_start, end],
                 'parts': [dependency(reader, 'non_exhaustive_members', nominal(reader, start, middle), [middle, middle + 1])],
                 'span': [start, end]}
+    # An adjectival outcome in object position has no participant of its own.
+    if OUTCOME_NOUN.fullmatch(raw):
+        return {'kind': 'cjk_nominal', 'head': raw, 'head_span': [start, end], 'parts': [], 'span': [start, end]}
     # A nominal event owns its actual participant and change/state predicate.
     if ((matches := list(_EVENT.finditer(raw))) and matches[-1].end() == len(raw)
             and (len(matches) == 1 or not re.search(r'以及|与|與|和|及|、', raw))):
@@ -461,6 +471,12 @@ def operations(reader, start, end):
         actor = re.match('公司', raw)
         body_start = start + 2
     body = reader.text[body_start:end]
+    outcome = _GOVERNED_OUTCOME.search(body)
+    if outcome:
+        # A coordinated operation may have an unexpressed subject. Preserve
+        # the existing enclosing actor and keep its outcome as the object.
+        omitted = (start, start) if outcome.start() == 0 and actor is None else None
+        return reader.clause(start, end, omitted)
     reclassify = re.fullmatch(r'(?P<subject>.+?)(?P<verb>重分類為|重分类为)(?P<object>.+)', body)
     if reclassify:
         sa, sb = body_start + reclassify.start('subject'), body_start + reclassify.end('subject')
@@ -640,7 +656,7 @@ def parse_composed(reader, start, end):
     # A bare 变动/发展/建设 may be a column or activity label. Its nominal
     # use is licensed inside an explicit adjunct, not as an asserted main
     # clause merely because a suffix resembles an event.
-    if not re.search(r'[，,]', raw) and re.search(r'(?:增长|上升|下降|减少|恢复|提升)$', raw):
+    if not re.search(r'[，,]', raw) and re.search(r'(?:增长|上升|下降|减少|恢复|提升)$', raw) and not _GOVERNED_OUTCOME.search(raw):
         return event(reader, start, end)
     return None
 
@@ -760,7 +776,7 @@ def validate_cjk_event(node, literal, *, joint_sources=()):
     from .cjk_narrative_requirements import _MANNER, _VERB
 
     if node.get('attribute') != node.get('predicate') or not re.fullmatch(
-            _EVENT.pattern + '|' + _VERB.pattern + '|' + _ACTION.pattern.split('(?P<verb>')[1].split(')')[0] + '|重分類為|重分类为', node.get('predicate', '')):
+            _EVENT.pattern + '|' + _VERB.pattern + '|' + _OPERATION_VERB + '|重分類為|重分类为', node.get('predicate', '')):
         raise ValueError('Chinese event predicate differs from interpreted action')
     own(node.get('predicate_source'), node['predicate'])
     for role in ('subject', 'object'):

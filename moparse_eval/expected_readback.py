@@ -21,6 +21,32 @@ from .representations import visible_text
 MARKDOWN = MarkdownIt("commonmark", {"html": True}).enable("table")
 
 
+def _printed_math_inline(state, silent):
+    """Keep explicit TeX indices and delimiters together before CommonMark emphasis."""
+    start = state.pos
+    if state.src.startswith(r'\(', start):
+        opening, closing = r'\(', r'\)'
+    elif state.src[start] == '$' and not state.src.startswith('$$', start) and (not start or state.src[start - 1] != '$'):
+        opening = closing = '$'
+    else:
+        return False
+    end = state.src.find(closing, start + len(opening), state.posMax)
+    if end < 0:
+        return False
+    body = state.src[start + len(opening):end]
+    if re.search(r'\\(?!(?:times|div|mathrm|text)\b)', body):
+        return False
+    if '\n' in body or not re.search(r'[_^]\s*\{|\\(?:times|div|mathrm|text)\b', body):
+        return False
+    if not silent:
+        token = state.push('printed_math', '', 0)
+        token.content = state.src[start:end + len(closing)]
+    state.pos = end + len(closing)
+    return True
+
+
+MARKDOWN.inline.ruler.before('escape', 'printed_math', _printed_math_inline)
+
 
 class ExpectedReadError(ValueError):
     """The evaluation reader must be repaired before publishing a grade."""
@@ -46,7 +72,7 @@ def _inline_tokens(tokens: list[Any]) -> str:
     """Render existing inline roles without reparsing their text as blocks."""
     parts = []
     for token in tokens:
-        if token.type in {"text", "code_inline"}:
+        if token.type in {"text", "code_inline", "printed_math"}:
             parts.append(token.content)
         elif token.type in {"softbreak", "hardbreak"}:
             parts.append("\n")
@@ -75,6 +101,20 @@ def _inline_references(tokens: list[Any]) -> list[dict[str, Any]]:
 
 def inline_text(text: str) -> str:
     return _inline_tokens(MARKDOWN.parseInline(text)).strip()
+
+
+_TIGHT_MARKDOWN_LEAD = re.compile(r'^\*\*([^*`\\<>\r\n]+[，。；：、,.;:—–])\*\*(?=[^\W_])')
+
+
+def tight_markdown_lead(raw: str, visible: str) -> list[list[int]]:
+    """Locate both markers of a run-in Markdown lead ending at clause punctuation."""
+    if raw.strip() != visible or not (lead := _TIGHT_MARKDOWN_LEAD.match(visible)):
+        return []
+    # An original escaped marker, code span, or delimiter nested in another
+    # Markdown construct is outside this complete-paragraph form.
+    if lead[1][0].isspace() or not any(char.isalpha() for char in lead[1]):
+        return []
+    return [[0, 2], [lead.end() - 2, lead.end()]]
 
 
 def declared_navigation_heading(expected: dict[str, Any]) -> dict[str, Any] | None:
@@ -152,7 +192,8 @@ def elements(markdown: str) -> list[Element]:
                 level = int(previous.tag[1:])
                 headings = [(n, t) for n, t in headings if n < level]
                 element = Element("heading", text, (a + 1, b), raw, tuple(t for _, t in headings), native_heading_level=level)
-                headings.append((level, text))
+                if text:
+                    headings.append((level, text))
             else:
                 image = token.children is not None and bool(token.children) and all(c.type in {"image", "softbreak", "hardbreak"}
                                                        for c in token.children)

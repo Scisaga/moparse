@@ -47,7 +47,8 @@ for _base, _forms in {
     "integrate": ("integrates", "integrated"), "improve": ("improves", "improved"),
     "reduce": ("reduces", "reduced"), "implement": ("implements", "implemented"),
     "achieve": ("achieves", "achieved"), "optimize": ("optimizes", "optimized"),
-    "advance": ("advances", "advanced"),
+    "advance": ("advances", "advanced"), "shorten": ("shortens", "shortened"),
+    "accelerate": ("accelerates", "accelerated"),
 }.items():
     NARRATIVE_ACTION_FORMS[_base] = _base
     NARRATIVE_ACTION_FORMS.update(dict.fromkeys(_forms, _base))

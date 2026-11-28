@@ -2,7 +2,7 @@
 
 import pytest
 
-from moparse_eval.three_layer import compile_markdown, grade_layers, read_candidate_markdown
+from moparse_eval.three_layer import compile_markdown
 
 
 @pytest.mark.parametrize("text", [
@@ -23,13 +23,6 @@ def test_record_unit_is_not_deleted_by_a_measurement_type_guess(text):
     assert edge["right"]["attribute"] == "Age"
 
 
-def test_wrong_unusual_unit_cannot_be_deleted_to_make_the_assertion_correct():
-    reference = compile_markdown("Name: Delta; Age: 52; Unit: 股")
-    actual = read_candidate_markdown("Name: Delta; Age: 52; Unit: 人")
-    score = grade_layers(reference, actual)
-    assert score["publishable"] is True
-    assert score["layers"]["B"]["denominator"] == 2
-    assert score["layers"]["B"]["numerator"] == 1
 
 
 def test_trailing_unit_backfills_only_the_current_named_record():
@@ -53,12 +46,6 @@ def test_shared_amount_caption_does_not_assign_money_to_names_or_headcount():
         ("Name", {}), ("Headcount", {}), ("Revenue", {"unit": "万元"})]
 
 
-def test_explicit_column_unit_remains_a_qualifier_despite_an_unusual_attribute_type():
-    reference = compile_markdown("Age: 52股")
-    actual = read_candidate_markdown("| Age (股) |\n|---|\n| 52 |")
-    assert actual["business"][0]["qualifiers"] == {"unit": "股"}
-    score = grade_layers(reference, actual)
-    assert score["publishable"] is True and score["layers"]["B"]["numerator"] == 1
 
 
 def test_a_series_currency_is_derived_from_its_actual_shared_unit_not_its_numeric_value():

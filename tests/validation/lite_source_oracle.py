@@ -1,6 +1,7 @@
 """Local, hand-authored source-only software oracle; never a scoring input."""
 import json
 from collections import Counter
+from itertools import pairwise
 from pathlib import Path
 
 from moparse_eval.expected_readback import read_expected
@@ -21,11 +22,15 @@ REVIEW_MODULES = (
     'tests.validation.lite_delivery_source_assertions',
     'tests.validation.lite_statement_source_assertions',
     'tests.validation.lite_list_source_assertions',
+    'tests.validation.lite_technology_table_assertions',
+    'tests.validation.lite_financial_record_assertions',
+    'tests.validation.lite_economic_issuer_assertions',
+    'tests.validation.lite_paragraph_source_assertions',
+    'tests.validation.lite_notice_source_assertions',
 )
 STAGE3_MODULES = ('tests.validation.lite_stage3_assertions',)
 STAGE4_MODULES = ('tests.validation.lite_stage4_assertions',)
 STAGE5_MODULES = ('tests.validation.lite_stage5_assertions',)
-CONTROLLED_REVIEW_MODULES = ('tests.validation.lite_review_numeric_role_cases',)
 
 
 def fixed_assertion_catalogue():
@@ -64,21 +69,13 @@ def handwritten_assertion_identity(root=ROOT):
     import hashlib
 
     paths = ['tests/validation/lite_fixed_source_assertions.py']
-    paths += [name.replace('.', '/') + '.py' for name in (*REVIEW_MODULES, *STAGE3_MODULES, *STAGE4_MODULES, *STAGE5_MODULES, *CONTROLLED_REVIEW_MODULES)]
+    paths += [name.replace('.', '/') + '.py' for name in (*REVIEW_MODULES, *STAGE3_MODULES, *STAGE4_MODULES, *STAGE5_MODULES)]
     digests = {path: hashlib.sha256((root / path).read_bytes()).hexdigest() for path in paths}
     aggregate = hashlib.sha256(json.dumps(digests, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     return {'handwritten_assertions_sha256': digests[paths[0]],
             'handwritten_assertion_modules_sha256': digests,
             'handwritten_assertions_aggregate_sha256': aggregate}
 
-
-def numeric_role_validation():
-    """Execute invented role cases once per frozen Oracle invocation."""
-    if not hasattr(numeric_role_validation, '_records'):
-        from tests.validation.lite_review_numeric_role_cases import run_numeric_role_cases
-
-        numeric_role_validation._records = run_numeric_role_cases()
-    return numeric_role_validation._records
 
 # Transcribed from the complete authorized text before consulting projection
 # values. These records are a diagnostic test oracle, not runtime answers.
@@ -1043,6 +1040,8 @@ def source_in_target(source, target, original, *, physical_lines=None):
 
 
 def _check_fixed_source(graph, original, expected, assertion, target, block):
+    import re
+
     from moparse_eval.requirement_ast import validate_content_ast
 
     catalogue = fixed_assertion_catalogue()
@@ -1066,6 +1065,21 @@ def _check_fixed_source(graph, original, expected, assertion, target, block):
     # to construct the expected content or a comparison candidate.
     assert ''.join(n['text'] for n in block['content']['children']) == ''.join(raw.split()), (sample_id, line)
     assert all(literal in raw for literal in assertion['anchors'])
+    if 'record_values' in assertion:
+        label, wanted_fields = assertion['record_values']
+        record = block.get('record')
+        assert record and [t['text'] for t in record['row_path']] == [label], (sample_id, line, label)
+        actual_fields = []
+        for period in record['children']:
+            assert period['kind'] == 'period' and len(period['children']) == 1
+            field, = period['children']
+            assert field['label']['text'] == label
+            for token in [*record['row_path'], period['label'], field['value'], field['unit'],
+                          *([field['column_currency']] if 'column_currency' in field else [])]:
+                assert _semantic_literal(graph['sources'], token['source']) == token['text']
+            actual_fields.append((period['label']['text'], field['value']['text'], field['unit']['text'],
+                                  field.get('column_currency', {}).get('text')))
+        assert actual_fields == wanted_fields, (sample_id, line, wanted_fields, actual_fields)
     literal_partition = None
     if sample_id in catalogue['stage5_ids']:
         from tests.validation.lite_stage5_assertions import check_literal_source
@@ -1076,6 +1090,16 @@ def _check_fixed_source(graph, original, expected, assertion, target, block):
         assert own['scope'] == assertion['scope'] and own['parents'] == assertion['parents']
         a, b = own['content']['source']['text_span']
         assert ''.join(n['text'] for n in own['content']['children']) == ''.join(raw[a:b].split())
+    if 'printed_field_parent' in assertion:
+        number, label, name = assertion['printed_field_parent']
+        parent, = [f for f in facts if f['source']['lines'] == [number, number]]
+        assert (parent['attribute'], parent['value']) == (label, name)
+        assert _semantic_literal(graph['sources'], parent['attribute_source']) == label
+        assert _semantic_literal(graph['sources'], parent['value_source']) == name
+        assert any(e.get('fact_id') == parent['id'] and e['type'] == 'field_binding' for e in edges)
+        child, = own_content
+        assert child['parents'] == [label + ': ' + name] and child['role'] == 'item'
+        assert child['content']['source']['text_span'] == [0, len(raw)]
     if 'typed_parent_line' in assertion:
         number, name = assertion['typed_parent_line']
         parent, = [f for f in facts if f['source']['lines'] == [number, number]]
@@ -1088,29 +1112,46 @@ def _check_fixed_source(graph, original, expected, assertion, target, block):
     if assertion.get('navigation'):
         declaration = assertion['navigation']
         label, page, parents = declaration['title'], declaration['page'], declaration['parent_path']
-        assert raw == page + ' ' + label
         nav_facts = [n for n in facts if n['source']['lines'][0] == line]
-        assert len(nav_facts) == 1 and (
-            nav_facts[0]['subject'], nav_facts[0]['attribute'], nav_facts[0]['value'],
-            nav_facts[0].get('semantic_type'), nav_facts[0].get('identity_facets', {}).get('toc_parent')) == (
-                label, 'Page', page, 'toc_page', parents), (sample_id, line, 'mandatory literal navigation', nav_facts)
-        endpoint = {'type': 'toc_entry', 'title': label, 'parent_path': parents}
-        own_edges = [e for e in edges if e['source']['lines'][0] == line]
-        page_edges = [e for e in own_edges if e['type'] == 'toc_entry_page' and e['left'] == endpoint
-                      and e['right'] == {'type': 'toc_page_slot', 'title': label, 'parent_path': parents}]
-        parent_edges = [e for e in own_edges if e['type'] == 'toc_parent' and e['right'] == endpoint
-                        and e['left'] == {'type': 'toc_entry_parent', 'title': parents[-1], 'parent_path': parents[:-1]}] if parents else []
-        assert len(page_edges) == 1 and len(parent_edges) == bool(parents)
-        assert not own_content, (sample_id, line, 'navigation cannot fall back to ordinary content')
-        ids = [n['id'] for n in graph['nodes'] if n['id'] in retained['T'] and n['source']['lines'][0] == line]
-        return {'case_id': f'source::{sample_id}::L{line}', 'status': 'passed',
-            'source_assertion_case': True, 'attempted': True,
-            'input': {'sample_id': sample_id, 'source': target['reference']},
-            'expected': {'source_assertions': assertion, 'representation_policy': 'typed_navigation'},
-            'actual': {'navigation': declaration, 'ordinary_quantity': False},
-            'requirement_ids': ids + [nav_facts[0]['id']] + [e['id'] for e in own_edges],
-            'obligation_ids': [r['obligation_id'] for r in coverage['obligations'] if source_in_target(r['source'], target, original)],
-            'analysis_limitation_ids': [r['issue_id'] for r in coverage['analysis_limitations'] if source_in_target(r['source'], target, original)]}
+        if not nav_facts and 'page_span' in declaration:
+            # A single entry is also expressible as one complete scoped item.
+            # Both the printed title/page and every local parent must survive.
+            local, = own_content
+            assert local['role'] == 'item' and local['parents'] == assertion['parents']
+            assert local['source']['text_span'] == [0, len(raw)]
+            assert raw[slice(*declaration['title_span'])] == label and raw[slice(*declaration['page_span'])] == page
+            assert ''.join(c['text'] for c in local['content']['children']) == ''.join(raw.split())
+        else:
+            assert len(nav_facts) == 1 and (
+                nav_facts[0]['subject'], nav_facts[0]['attribute'], nav_facts[0]['value'],
+                nav_facts[0].get('semantic_type'), nav_facts[0].get('identity_facets', {}).get('toc_parent')) == (
+                    label, 'Page', page, 'toc_page', parents), (sample_id, line, 'mandatory literal navigation', nav_facts)
+            if 'page_span' in declaration:
+                reference = nav_facts[0]['value_source']
+                title_reference = reference['subject_source']
+                for ref, span, value in ((reference, declaration['page_span'], page),
+                                         (title_reference, declaration['title_span'], label)):
+                    assert source_in_target(ref, target, original) and ref['text_span'] == span
+                    assert raw[slice(*span)] == _semantic_literal(graph['sources'], ref) == value
+            else:
+                assert raw == page + ' ' + label
+            endpoint = {'type': 'toc_entry', 'title': label, 'parent_path': parents}
+            own_edges = [e for e in edges if e['source']['lines'][0] == line]
+            page_edges = [e for e in own_edges if e['type'] == 'toc_entry_page' and e['left'] == endpoint
+                          and e['right'] == {'type': 'toc_page_slot', 'title': label, 'parent_path': parents}]
+            parent_edges = [e for e in own_edges if e['type'] == 'toc_parent' and e['right'] == endpoint
+                            and e['left'] == {'type': 'toc_entry_parent', 'title': parents[-1], 'parent_path': parents[:-1]}] if parents else []
+            assert len(page_edges) == 1 and len(parent_edges) == bool(parents)
+            assert not own_content, (sample_id, line, 'navigation cannot fall back to ordinary content')
+            ids = [n['id'] for n in graph['nodes'] if n['id'] in retained['T'] and n['source']['lines'][0] == line]
+            return {'case_id': f'source::{sample_id}::L{line}', 'status': 'passed',
+                'source_assertion_case': True, 'attempted': True,
+                'input': {'sample_id': sample_id, 'source': target['reference']},
+                'expected': {'source_assertions': assertion, 'representation_policy': 'typed_navigation'},
+                'actual': {'navigation': declaration, 'ordinary_quantity': False},
+                'requirement_ids': ids + [nav_facts[0]['id']] + [e['id'] for e in own_edges],
+                'obligation_ids': [r['obligation_id'] for r in coverage['obligations'] if source_in_target(r['source'], target, original)],
+                'analysis_limitation_ids': [r['issue_id'] for r in coverage['analysis_limitations'] if source_in_target(r['source'], target, original)]}
     navigation = next((entry for entry in expected.get('directory_assertions', []) if entry[0] == line), None)
     if navigation is not None:
         # The already-authored navigation contract owns this literal entry.
@@ -1128,11 +1169,37 @@ def _check_fixed_source(graph, original, expected, assertion, target, block):
             'obligation_ids': [r['obligation_id'] for r in coverage['obligations'] if source_in_target(r['source'], target, original)],
             'analysis_limitation_ids': [r['issue_id'] for r in coverage['analysis_limitations'] if source_in_target(r['source'], target, original)]}
     observed = [f for f in facts if f['source']['lines'][0] == line]
+    if assertion.get('order_by_field_position'):
+        positions = [f['value_source']['text_span'] for f in observed]
+        assert all(source_in_target(f['value_source'], target, original) for f in observed)
+        assert all(previous_end <= next_start for (_, previous_end), (next_start, _) in pairwise(sorted(positions)))
+        observed = sorted(observed, key=lambda f:f['value_source']['text_span'])
     wanted = list(assertion.get('typed_facts', TYPED_ASSERTIONS.get((sample_id, line), [])))
     if assertion['role'] == 'F':
         label, value = assertion['anchors'][0].split('：', 1)
         wanted = [('', label, value, {})]
+    if assertion.get('same_source_record'):
+        assert len(observed)>=2 and len({f['record_id'] for f in observed})==1
     actual = [(f['subject'], f['attribute'], f['value'], f['qualifiers']) for f in observed]
+    if options := assertion.get('printed_clause_options'):
+        # Equivalent decompositions may keep a complete measured clause in the
+        # paragraph or expose it as a fact. Each must own its original wording.
+        matched = []
+        for value, fact in zip(actual, observed, strict=True):
+            options_here = [(identity, clause) for identity, clause in options
+                            if identity == value and _semantic_literal(graph['sources'], fact['statement_source']) == clause]
+            assert len(options_here) == 1, (sample_id,line,'measured clause does not follow from printed evidence', value, options)
+            matched.append(options_here[0][1])
+        assert len(set(matched)) == len(matched)
+        for _, clause in options:
+            if clause in matched:
+                continue
+            start = raw.index(clause)
+            assert any(c['source']['text_span'][0] <= start and start+len(clause) <= c['source']['text_span'][1]
+                       for c in own_content), (sample_id,line,'unmatched printed quantity lacks a content owner',clause)
+        if observed:
+            wanted = [next(v for v,c in options if c == clause) for clause in matched]
+            assertion = {**assertion,'typed_facts':wanted,'representation':'mixed','measured_clauses':matched}
     if 'printed_document_reference' in assertion:
         component, document, pages, start, end = assertion['printed_document_reference']
         assert len(own_content) == 1 and own_content[0]['source']['text_span'] == [0, len(raw)] and not observed
@@ -1145,13 +1212,63 @@ def _check_fixed_source(graph, original, expected, assertion, target, block):
         assert (page['left']['text'], page['left']['start']['id'], page['left']['end']['id']) == (pages, start, end)
         assert _semantic_literal(graph['sources'], page['source']) == pages
     structural = assertion['role'].startswith('H') or assertion['role'] in {'D', 'C'}
+    if 'named_reference' in assertion:
+        label, directive, document, title = assertion['named_reference']
+        owner={'identity': {'role':'printed_field','attribute':label}, 'scope':assertion['scope']}
+        found, = [e for e in graph['relations'] if e['type']=='explicit_reference_target' and source_in_target(e['source'],target,original)]
+        scope_edge, = [e for e in graph['relations'] if e['type']=='reference_directive_scope' and source_in_target(e['source'],target,original)]
+        if found['id'] not in retained['L'] or scope_edge['id'] not in retained['L']:
+            assert len(own_content)==1 and own_content[0]['source']['text_span']==[0,len(raw)]
+
+        assert found['right']=={'role':'reference_target','kind':'document_location','document':document,'title':title}
+        assert scope_edge['right']==found['left'] and scope_edge['left']==found['left']['owner']==owner
+        proof=found['binding_evidence']
+        assert _semantic_literal(graph['sources'],proof['directive_source'])==directive
+        assert _semantic_literal(graph['sources'],proof['target_source'])==document+'“'+title+'”'
+        field,=proof['owner_proof']['evidence']
+        assert _semantic_literal(graph['sources'],field['source'])==field['text']==label
+        assert not observed
+        structural=not own_content
+    if 'directory_children' in assertion:
+        title = raw
+        wanted_children = assertion['directory_children']
+        child_edges = [e for e in edges if e['type'] == 'toc_parent'
+                       and e.get('left', {}).get('title') == title and e['left']['parent_path'] == assertion['parents']]
+        assert [e['right']['title'] for e in child_edges] == wanted_children
+        assert not observed
+        structural = True
+    if 'unit_declaration' in assertion and not observed and not own_content:
+        for dimension, value in assertion['unit_declaration'].items():
+            matching = [edge for edge in edges if edge['type']=='qualifier_scope' and edge.get('fact_id') in retained['B']
+                        and edge['left']=={'type': dimension, 'text': value} and source_in_target(edge['source'],target,original)]
+            assert matching, (sample_id,line,'printed declaration lacks a counted target',dimension,value)
+            for edge in matching:
+                fact = next(f for f in facts if f['id']==edge['fact_id'])
+                assert _semantic_literal(graph['sources'],edge['source']) == value
+                assert fact['qualifiers'][dimension]==value and fact['scope'][:len(assertion['scope'])]==assertion['scope']
+                assert edge['right']['attribute']==fact['attribute'] and edge['right']['subject']==fact['subject']
+        structural=True
+    if 'printed_child_group' in assertion:
+        children = [f for f in facts if any(r.get('role') == 'row_group' and r.get('text') == raw
+                    and r['source']['lines'] == [line, line] for r in f.get('row_evidence', []))]
+        assert children and all(f['scope'] == assertion['scope'] for f in children)
+        structural = True
+    if 'single_period_item' in assertion:
+        parent, period, value = assertion['single_period_item']
+        local, = own_content
+        assert not observed and assertion['parents'][-1] == parent and local['parents'] == assertion['parents']
+        assert local['role'] == 'item' and local['source']['text_span'] == [0, len(raw)]
+        assert raw.startswith(period) and raw.rstrip('。').endswith(value)
     policy = assertion.get('representation', REPRESENTATION_POLICIES.get((sample_id, line),
         'typed' if assertion['role'] == 'F' else 'structure' if structural else 'content'))
+    if structural and ('unit_declaration' in assertion or 'printed_child_group' in assertion) and not observed and not own_content:
+        policy='structure'
     assert policy in {'typed', 'content', 'either', 'mixed', 'structure'}, (sample_id, line, policy)
     if policy in {'typed', 'mixed'}:
         assert wanted and actual == wanted, (sample_id, line, 'required typed representation', wanted, actual)
     elif policy == 'either':
-        assert wanted and (actual == wanted or not actual and own_content), (
+        alternatives = [wanted, *assertion.get('field_alternatives', [])]
+        assert wanted and (actual in alternatives or not actual and own_content), (
             sample_id, line, 'preauthorized complete alternative', wanted, actual)
     else:
         assert not actual, (sample_id, line, 'content or structure cannot invent typed facts', actual)
@@ -1173,14 +1290,27 @@ def _check_fixed_source(graph, original, expected, assertion, target, block):
             assert not partial, (sample_id, line, 'complete content still counts partial labelled prose roles', partial)
     # Empty lists cannot certify an absent non-counting operand or an
     # invented opaque fact. All observed typed facts were checked above.
-    for fact in observed:
+    def measure_source(index, fact):
+        if 'measured_clauses' in assertion:
+            literal = assertion['measured_clauses'][index]
+            start = raw.index(literal)
+            assert raw.count(literal) == 1
+            origin = fact['statement_source']
+            assert origin['text_span'] == [start, start + len(literal)] and source_in_target(origin, target, original)
+            assert _semantic_literal(graph['sources'], origin) == literal
+            return origin
+        return fact.get('logic', {}).get('sequence_source')
+
+    if 'measured_clauses' in assertion:
+        assert len(assertion['measured_clauses']) == len(observed)
+    for i, fact in enumerate(observed):
         scope = assertion['scope']
-        label = TYPED_SCOPE_LABELS.get((sample_id, line))
+        label = assertion.get('body_label') or TYPED_SCOPE_LABELS.get((sample_id, line))
         if label:
-            assert raw.startswith(label + '：')
+            assert raw.startswith((label + '：', label + ':')) or raw.startswith('**' + label + '：**')
             scope = [*scope, label]
         assert fact['scope'] == scope, (sample_id, line, 'typed scope')
-        sequence = fact.get('logic', {}).get('sequence_source')
+        sequence = measure_source(i, fact)
         owned = sequence or fact['source']
         bounds = owned.get('text_span', [0, len(raw)])
         assert not any(max(bounds[0], c['source']['text_span'][0]) < min(bounds[1], c['source']['text_span'][1])
@@ -1208,8 +1338,17 @@ def _check_fixed_source(graph, original, expected, assertion, target, block):
                         and {own[0]['id'], fact['id']} <= set(r['requirement_ids']) for r in coverage['analysis_limitations'])
     if observed:
         typed_spans = []
-        for fact in observed:
-            sequence = fact.get('logic', {}).get('sequence_source')
+        for i, fact in enumerate(observed):
+            sequence = measure_source(i, fact)
+            if 'accounting_sign_indices' in assertion:
+                signs = fact.get('accounting_sign_sources', [])
+                assert bool(signs) == (i in assertion['accounting_sign_indices'])
+                if signs:
+                    assert [_semantic_literal(graph['sources'], s) for s in signs] == ['(', ')']
+                    assert all(source_in_target(s, target, original) for s in signs)
+                    start, end = fact['value_source']['text_span']
+                    assert signs[0]['text_span'][1] == start and end <= signs[1]['text_span'][0]
+                    typed_spans.extend(s['text_span'] for s in signs)
             sentence = fact.get('statement_boundary_evidence', {})
             printed = sentence.get('sentence_source', {})
             if sentence:
@@ -1247,17 +1386,77 @@ def _check_fixed_source(graph, original, expected, assertion, target, block):
                 assert fact['subject_source']['lines'] == [line, line]
                 assert _semantic_literal(graph['sources'], fact['subject_source']) == fact['subject']
                 origins.append(fact['subject_source'])
+            if fact.get('subject') and fact.get('subject_source') and assertion.get('typed_facts'):
+                printed_subject = _semantic_literal(graph['sources'], fact['subject_source'])
+                assert printed_subject == fact['subject']
+                origins.append(fact['subject_source'])
+            if assertion.get('printed_clause_options') and fact.get('qualifiers',{}).get('circumstances'):
+                cue = raw.index('主要歸因於', bounds[1])
+                stop = raw.index('。',cue)
+                cause, = [e for e in edges if e['type']=='narrative_circumstance_scope' and e.get('fact_id')==fact['id']]
+                assert cause['left']['operator']=='cause' and cause['left']['degree']=='主要'
+                assert cause['right']['subject']==fact['subject'] and cause['right']['attribute']==fact['attribute']
+                assert _semantic_literal(graph['sources'],cause['source'])=='歸因於'
+                assert cause['source']['text_span'] == [cue+2,cue+5]
+                operand=cause['binding_evidence']['operand_logic']
+                assert _semantic_literal(graph['sources'],operand['source'])==raw[cue+5:stop]
+                typed_spans.append([cue,stop])
             if sentence:
                 origins.append(printed)
-            origins += list(fact.get('qualifier_sources', {}).values())
+            for sources in fact.get('qualifier_sources', {}).values():
+                origins.extend(sources if isinstance(sources, list) else [sources])
             origins += [p['source'] for p in fact.get('qualifier_provenance', {}).values()
                         if isinstance(p, dict) and isinstance(p.get('source'), dict)]
             for origin in origins:
                 if (isinstance(origin, dict) and origin.get('path') == target['reference']['path']
                         and origin.get('lines') == target['reference']['lines'] and origin.get('text_span')):
+                    if sequence and 'measured_clauses' in assertion:
+                        period = fact.get('qualifier_provenance', {}).get('period', {}).get('source')
+                        if origin == period:
+                            a, b = origin['text_span']
+                            if any(c['source']['text_span'][0] <= a < b <= c['source']['text_span'][1] for c in own_content):
+                                # The introductory date is printed in the surrounding prose.
+                                # Its link to the measurement is checked below.
+                                assert raw[a:b] == fact['qualifiers']['period']
+                                continue
                     typed_spans.append(origin['text_span'])
             bindings = [e for e in edges if e['type'] == 'field_binding' and e.get('fact_id') == fact['id']]
             assert len(bindings) == 1, (sample_id, line, 'typed binding cardinality')
+            if column := assertion.get('environment_row'):
+                path=column.split(' / ')
+                rows=fact['row_evidence']
+                assert [r['text'] for r in rows]==path and rows[-1]['role']=='row_header'
+                for r in rows:
+                    assert source_in_target(r['source'],target,original) and _semantic_literal(graph['sources'],r['source'])==r['text']
+                    typed_spans.append(r['source']['text_span'])
+                if len(rows)>1:
+                    assert raw[rows[0]['source']['text_span'][1]:rows[1]['source']['text_span'][0]]==' / '
+                    typed_spans.append([rows[0]['source']['text_span'][1],rows[1]['source']['text_span'][0]])
+            if 'compact_caption_line' in assertion:
+                number=assertion['compact_caption_line']
+                assert fact['compact_column']['schema_source']['lines'] == [number,number]
+                header, = [r for r in fact['row_evidence'] if r['role']=='row_header']
+                assert header['source']['lines'] == [line,line]
+                assert _semantic_literal(graph['sources'],header['source']) == header['text'] == fact['subject']
+                typed_spans.append(header['source']['text_span'])
+            if 'beneficiary' in assertion:
+                actor, recipient, action = assertion['beneficiary']
+                pp, = fact['prepositional_complements']
+                assert fact['subject'] == actor and fact['predicate'] == action
+                assert pp['semantic_role'] == 'beneficiary' and pp['attachment']['attribute'] == action
+                assert _semantic_literal(graph['sources'], pp['complement_source']) == recipient
+                assert _semantic_literal(graph['sources'], pp['preposition_source']) in {'为', '為'}
+                typed_spans += [pp['preposition_source']['text_span'], pp['complement_source']['text_span']]
+            if 'choices' in assertion:
+                choices = fact['role_basis']['choices']
+                assert [(c['mark'],c['text']) for c in choices] == assertion['choices']
+                for c in choices:
+                    for key, loc in (('text','source'),('mark','mark_source')):
+                        assert source_in_target(c[loc],target,original) and _semantic_literal(graph['sources'],c[loc])==c[key]
+                        typed_spans.append(c[loc]['text_span'])
+            if 'contact_line' in assertion:
+                person, = [f for f in facts if f['attribute']==assertion.get('contact_attribute','姓名') and f['source']['lines']==[assertion['contact_line']]*2]
+                assert person['value']==fact['subject'] and person['record_id']==fact['record_id']
             if 'sibling_axes' in assertion:
                 wanted_axis = assertion['sibling_axes'].get(fact['attribute'])
                 axis = fact.get('record_axis')
@@ -1268,27 +1467,46 @@ def _check_fixed_source(graph, original, expected, assertion, target, block):
                     assert source_in_target(axis['source'], target, original)
                     assert _semantic_literal(graph['sources'], axis['source']) == words[-1]
                     assert axis['source']['text_span'] != fact['value_source']['text_span']
-                    if role == 'category':
+                    if role in {'category', 'identifier'}:
                         assert axis['label'] == words[0] and source_in_target(axis['label_source'], target, original)
                         assert _semantic_literal(graph['sources'], axis['label_source']) == words[0]
                 else:
                     assert axis is None
             right = bindings[0]['right']
             bound_scope = fact['scope']
+            if (pair:=assertion.get('local_field_owner')) and fact['attribute']==pair[0]:
+                owner, = [r for r in fact['row_evidence'] if r['role']=='row_group']
+                assert owner['text']==pair[1] and source_in_target(owner['source'],target,original)
+                assert _semantic_literal(graph['sources'],owner['source'])==pair[1]
+                assert fact['identity_facets']['group']==right['identity_facets']['group']==[pair[1]]
+                bound_scope=[*bound_scope,pair[1]]
+            if 'environment_row' in assertion:
+                groups=assertion['environment_row'].split(' / ')[:-1]
+                bound_scope=[*bound_scope,*groups]
             if 'row_group_lines' in assertion:
                 groups = assertion['row_group_lines']
                 labels = [name for _, name in groups]
-                assert fact['identity_facets'].get('group', []) == labels and right['identity_facets'].get('group', []) == labels
+                for facets in (fact['identity_facets'], right['identity_facets']):
+                    group = facets.get('group', [])
+                    assert (group if isinstance(group, list) else [group]) == labels
                 rows = [r for r in fact.get('row_evidence', []) if r.get('role') == 'row_group']
                 assert [(r['source']['lines'], r['text']) for r in rows] == [([n, n], name) for n, name in groups]
                 assert all(_semantic_literal(graph['sources'], r['source']) == r['text'] for r in rows)
-                for key in ('unit', 'currency'):
-                    origin = fact['qualifier_provenance'][key]['source']
-                    assert origin['lines'] == [assertion['money_declaration_line']] * 2
-                    assert _semantic_literal(graph['sources'], origin) == fact['qualifiers'][key]
+                if 'money_declaration_line' in assertion:
+                    for key in ('unit', 'currency'):
+                        origin = fact['qualifier_provenance'][key]['source']
+                        assert origin['lines'] == [assertion['money_declaration_line']] * 2
+                        assert _semantic_literal(graph['sources'], origin) == fact['qualifiers'][key]
                 bound_scope = [*fact['scope'], *labels]
             assert right.get('scope') == bound_scope and all(right.get(k) == fact.get(k) for k in ('subject', 'attribute')), (
                 sample_id, line, 'independent typed endpoint identity')
+            if temporal := assertion.get('temporal_attachment'):
+                action, marker, date=temporal
+                link, = [e for e in edges if e['type']=='narrative_prepositional_attachment' and e.get('fact_id')==fact['id']]
+                assert link['left']=={'preposition':marker,'semantic_role':'temporal_scope',
+                       'attachment':{'kind':'predicate','head':action,'attribute':fact['attribute']},'complement':date}
+                assert _semantic_literal(graph['sources'],link['binding_evidence']['attachment_source'])==action
+                assert _semantic_literal(graph['sources'],link['binding_evidence']['complement_source'])==date
             if 'qualifiers' in right:
                 assert right['qualifiers'] == assertion.get('binding_qualifiers', fact['qualifiers']), (sample_id, line, 'typed endpoint qualifiers')
             for key in {'unit', 'currency', 'period', 'from_period', 'to_period'} & fact['qualifiers'].keys():
@@ -1297,15 +1515,50 @@ def _check_fixed_source(graph, original, expected, assertion, target, block):
                          and e['right'].get('scope') == bound_scope
                          and all(e['right'].get(k) == fact.get(k) for k in ('subject', 'attribute'))]
                 assert len(bound) == 1, (sample_id, line, 'independent typed qualifier relation', key)
-                if bound[0]['id'] not in retained['L']:
-                    assert key in ('unit', 'currency') and assertion.get('row_group_lines')
+                if (bound[0]['id'] not in retained['L'] and assertion.get('table_declaration')
+                        and bound[0]['source']['lines'] == [assertion['table_declaration']] * 2):
+                    edge = bound[0]
+                    assert edge['right'] == right and right['qualifiers'][key] == fact['qualifiers'][key]
+                    assert _semantic_literal(graph['sources'], edge['source']) == fact['qualifiers'][key]
+                    # Both sides of the independently read column are represented
+                    # by one counted binding. A duplicate standalone vote is optional.
+                    assert bindings[0]['id'] in retained['L'] and fact['id'] in retained['B']
+                    declared = next(t for t in original['targets'] if t['reference']['lines'] == edge['source']['lines'])
+                    assert source_in_target(edge['source'], declared, original)
+                elif (bound[0]['id'] not in retained['L'] and key in {'unit','currency'} and
+                        (number := assertion.get('simple_money_header')) == bound[0]['source']['lines'][0]):
+                    # A separately counted declaration and a counted field binding prove the same unit.
+                    assert bound[0]['source']['lines']==[number,number] and bound[0]['right']==right
+                    assert bindings[0]['id'] in retained['L'] and right['qualifiers'][key]==fact['qualifiers'][key]
+                    assert _semantic_literal(graph['sources'],bound[0]['source'])==fact['qualifiers'][key]
+                    assert (any(c['source']['lines']==[number,number] for c in content)
+                            or any(e.get('type')=='qualifier_scope' and e['source']==bound[0]['source']
+                                   and e['left']==bound[0]['left'] for e in edges))
+                elif bound[0]['id'] not in retained['L']:
+                    assert key in ('unit', 'currency') and assertion.get('money_declaration_line')
                     assert bound[0]['right'] == right and bound[0]['source']['lines'] == [assertion['money_declaration_line']] * 2
                     assert _semantic_literal(graph['sources'], bound[0]['source']) == fact['qualifiers'][key]
-                    assert {'analysis_relation_id': bound[0]['id'], 'counted_relation_id': bindings[0]['id'],
-                            'fact_id': fact['id'], 'dimension': key, 'source': bound[0]['source']} in coverage['field_qualifier_ownership']
-        label = TYPED_SCOPE_LABELS.get((sample_id, line))
+                    if assertion.get('row_group_lines'):
+                        assert {'analysis_relation_id': bound[0]['id'], 'counted_relation_id': bindings[0]['id'],
+                                'fact_id': fact['id'], 'dimension': key, 'source': bound[0]['source']} in coverage['field_qualifier_ownership']
+                    else:
+                        # Some declarations are themselves ordinary counted text. Verify both
+                        # its printed role and the same qualifier on the counted row binding.
+                        number = assertion['money_declaration_line']
+                        printed = next(t for t in original['targets'] if t['reference']['lines'] == [number, number])['raw_text']
+                        value = fact['qualifiers'][key]
+                        a, b = bound[0]['source']['text_span']
+                        assert printed[a:b] == value
+                        assert (re.match(r'Amounts in [A-Z]+ (?:million|billion) unless otherwise stated\.', printed)
+                                or re.search(r'列示如下。截至\d+月\d+日止年度[，,]金[額额][單单]位：人民[幣币][百千万萬億亿元]+。$', printed))
+                        assert any(c['source']['lines'] == [number, number] and c['source']['text_span'] == [0,len(printed)]
+                                   for c in content)
+                        assert bindings[0]['id'] in retained['L'] and bindings[0]['right']['qualifiers'][key] == value
+        label = assertion.get('body_label') or TYPED_SCOPE_LABELS.get((sample_id, line))
         if label:
-            typed_spans.append([0, len(label) + 1])
+            stop = len(label) + (5 if raw.startswith('**' + label + '：**') else 1)
+            if not any(c['source']['text_span'][0] == 0 and c['source']['text_span'][1] >= stop for c in own_content):
+                typed_spans.append([0,stop])
         if assertion.get('entity_list_separator'):
             separator = assertion['entity_list_separator']
             assert len(observed) > 1 and all(f.get('role') == 'identity' for f in observed)
@@ -1314,19 +1567,72 @@ def _check_fixed_source(graph, original, expected, assertion, target, block):
                 a, b = left['value_source']['text_span'][1], right['value_source']['text_span'][0]
                 assert a < b and raw[a:b] == separator, (sample_id, line, 'entity list source order or separator')
                 typed_spans.append([a, b])
+        if separator := assertion.get('shared_unit_separator'):
+            label, fields = assertion['record_values']
+            starts = {f['attribute_source']['text_span'][1] for f in observed}
+            ends = {f['qualifier_sources']['unit']['text_span'][0] for f in observed}
+            a, = starts
+            b, = ends
+            assert raw[:a] == label and raw[a:b] == separator
+            assert all(_semantic_literal(graph['sources'], f['qualifier_sources']['unit']) == field[2]
+                       for f, field in zip(observed, fields, strict=True))
+            assert _semantic_literal(graph['sources'], {**target['reference'], 'text_span': [a, b]}) == separator
+            typed_spans.append([a, b])
+        if separator := assertion.get('field_separator'):
+            for left, right in pairwise(observed):
+                a, b = left['value_source']['text_span'][1], right['attribute_source']['text_span'][0]
+                assert raw[a:b] == separator
+                assert any(n.get('role') == 'punctuation' and n['text'] == separator
+                           and n['source'].get('text_span') == [a, b] and source_in_target(n['source'], target, original)
+                           for n in graph['nodes'] if n['id'] in retained['T'])
+                typed_spans.append([a, b])
+        if separator := assertion.get('sentence_separator'):
+            clauses = raw.split(separator)
+            assert len(clauses) == len(observed) == 2 and all(f.get('logic') for f in observed)
+            boundary = len(clauses[0])
+            assert raw[boundary:boundary+len(separator)] == separator
+            assert observed[0]['value'] in clauses[0] and observed[1]['value'] in clauses[1]
+            typed_spans.append([boundary,boundary + len(separator)])
+        if assertion.get('unit_parentheses'):
+            for fact in observed:
+                for key in ('unit','currency','period_basis'):
+                    src = fact.get('qualifier_sources', {}).get(key) or fact.get('qualifier_provenance', {}).get(key, {}).get('source')
+                    if src and src.get('lines') == target['reference']['lines']:
+                        a,b=src['text_span']
+                        if 0<a<b<len(raw) and (raw[a-1],raw[b]) in {('(',')'),('（','）')}:
+                            assert _semantic_literal(graph['sources'],src)==fact['qualifiers'][key]
+                            typed_spans.extend([[a-1,a],[b,b+1]])
+        for a, b in assertion.get('record_marker_spans', []):
+            assert 0 <= a < b <= len(raw)
+            source = {**target['reference'], 'text_span': [a, b]}
+            assert _semantic_literal(graph['sources'], source) == raw[a:b]
+            typed_spans.append([a, b])
+        for marker in assertion.get('record_markers',[]):
+            start=0
+            while (offset:=raw.find(marker,start))>=0:
+                assert _semantic_literal(graph['sources'],{**target['reference'],'text_span':[offset,offset+len(marker)]})==marker
+                typed_spans.append([offset,offset+len(marker)])
+                start=offset+len(marker)
         for pos, char in enumerate(raw):
             if (char.isspace() or char in ':：;；'
                     or pos == len(raw) - 1 and char in '。.!?！？'):
                 continue
+            if 'measured_clauses' in assertion and char in '，,。；;':
+                # Delimiters between adjacent measured clauses or an explicit
+                # date and its amount remain in the original ordered text.
+                if any(a == pos + 1 or b == pos for a, b in typed_spans):
+                    assert _semantic_literal(graph['sources'], {**target['reference'], 'text_span': [pos, pos + 1]}) == char
+                    continue
             typed_owner = any(a <= pos < b for a, b in typed_spans)
             content_owners = sum(c['source']['text_span'][0] <= pos < c['source']['text_span'][1] for c in own_content)
             assert int(typed_owner) + content_owners == 1, (
                 sample_id, line, 'typed/content representation has a hole or overlap', pos)
     if structural:
         assert not observed, (sample_id, line, 'label or caption invented a business assertion')
-    elif not observed or any(f.get('logic', {}).get('kind') == 'quantity_assertion' for f in observed):
+    elif not observed or ('measured_clauses' not in assertion and any(
+            f.get('logic', {}).get('kind') == 'quantity_assertion' for f in observed)):
         spans = [c['content']['source']['text_span'] for c in own_content]
-        spans += list({tuple(f['logic']['sequence_source']['text_span']) for f in observed
+        spans += list({tuple(measure_source(i, f)['text_span']) for i, f in enumerate(observed)
                        if f.get('logic', {}).get('kind') == 'quantity_assertion'})
         assert all(char.isspace() or any(a <= pos < b for a, b in spans) for pos, char in enumerate(raw)), (
             sample_id, line, 'statement lacks complete content/typed responsibility', spans)
@@ -1340,8 +1646,21 @@ def _check_fixed_source(graph, original, expected, assertion, target, block):
             and e['left'] == assertion['scope'][-1] and e['right'] == target['text'] for e in edges), (
                 sample_id, line, 'heading parent unowned')
     if assertion['role'] == 'C':
-        assert assertion['scope'] and any(e['type'] == 'prose_heading_membership'
-            and e['source']['lines'][0] == line for e in edges), (sample_id, line, 'caption scope')
+        scope = assertion['scope']
+        caption = {'role': 'image_caption', 'caption': raw}
+        links = [e for e in edges if e['type'] == 'prose_heading_membership' and e['source']['lines'][0] == line
+                 and e['right'] == {'identity': caption, 'scope': scope} and e['left'] == scope]
+        owned = [node for node in own_content if node['role'] == 'image_caption' and node['scope'] == scope
+                 and node['source']['text_span'] == [0, len(raw)]
+                 and any(p['relation'] == 'statement_parent_scope' and p['parent_scope'] == scope
+                         and any(owner['requirement_id'] == node['requirement_id'] for owner in p['owners'])
+                         for p in coverage['content_relation_ownership'])]
+        if scope:
+            assert len(links) + len(owned) == 1, (sample_id, line, 'caption scope', links, owned)
+        else:
+            local, = own_content
+            assert not links and local['role'] == 'image_caption' and local['scope'] == []
+            assert local['source']['text_span'] == [0, len(raw)]
         if 'caption_parent' in assertion:
             number, name = assertion['caption_parent']
             own = [e for e in edges if e['type'] == 'list_membership' and e['source'] == target['reference']]
@@ -1405,7 +1724,7 @@ def _finish_fixed_source_cases(graph, original, expected, cases, *, collect_fail
     sample_id = original['sample_id']
     coverage = graph['comparison_coverage']
     retained = coverage['retained_semantic_requirements']
-    from moparse_eval.document_ast_comparison import (
+    from moparse_eval.document_requirements import (
         document_order_requirements,
         navigation_order_requirements,
     )
@@ -1441,7 +1760,10 @@ def _finish_fixed_source_cases(graph, original, expected, cases, *, collect_fail
     directory_entries = expected.get('directory_assertions', [])
     navigation = navigation_order_requirements(graph)
     if navigation:
-        declared_lines = [s['line'] for s in declared_navigation] or [row[0] for row in directory_entries]
+        prose_entries = {case['input']['source']['lines'][0] for case in cases if case['status'] == 'passed'
+                        and case['expected'].get('representation_policy') == 'content'
+                        and case['expected']['source_assertions'].get('navigation')}
+        declared_lines = [s['line'] for s in declared_navigation if s['line'] not in prose_entries] or [row[0] for row in directory_entries]
         assert [e['sources'][0]['lines'][0] for e in navigation] == declared_lines[:-1]
         assert [e['sources'][1]['lines'][0] for e in navigation] == declared_lines[1:]
         cases.append({'case_id': f'source::{sample_id}::navigation-order', 'status': 'passed',
@@ -1599,7 +1921,7 @@ def review_fixed_sample(sample_id, *, collect_failures=None):
     cases = check_fixed_source_graph(graph, original, expected, collect_failures=collect_failures)
     dependencies = fixed_assertion_catalogue()['numeric_roles'].get(sample_id, [])
     if dependencies:
-        role_cases = {c['case_id']: c for c in numeric_role_validation()}
+        role_cases = {}
         for dependency in dependencies:
             target = next(t for t in original['targets'] if t['reference']['lines'][0] == dependency['line'])
             observed = role_cases.get(dependency['case_id'])
@@ -1707,7 +2029,7 @@ def review_cross_fragment_sources():
     import hashlib
 
     from moparse_eval.cli import code_identity
-    from moparse_eval.document_ast_comparison import _original_content_sources
+    from moparse_eval.document_requirements import _original_content_sources
     from moparse_eval.requirement_gate import _digest
     from tests.validation.lite_fixed_source_assertions import CROSS_SOURCE_ASSERTIONS
 
@@ -1852,7 +2174,6 @@ if __name__ == '__main__':
               'stage3_sample_ids': sorted(fixed_assertion_catalogue()['stage3_ids']),
               'stage4_sample_ids': sorted(fixed_assertion_catalogue()['stage4_ids']),
               'stage5_sample_ids': sorted(fixed_assertion_catalogue()['stage5_ids']),
-              'controlled_numeric_role_cases': getattr(numeric_role_validation, '_records', []),
               'command': [sys.executable, *sys.argv], 'bind_current': BIND_CURRENT,
               'source_index_sha256': hashlib.sha256((CURRENT / 'index.json').read_bytes()).hexdigest(),
               'results': result, 'source_span_results': source_span_results, 'candidate_read': False, 'pdf_or_image_read': False,

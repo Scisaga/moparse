@@ -6,12 +6,7 @@ import pytest
 
 from moparse_eval.cjk_measurement_requirements import read_cjk_measurements
 from moparse_eval.cjk_narrative_requirements import read_cjk_narrative
-from moparse_eval.three_layer import (
-    compile_expected,
-    compile_markdown,
-    grade_layers,
-    read_candidate_markdown,
-)
+from moparse_eval.three_layer import compile_expected
 
 SOURCE = {'path': '<invented-cjk-measurements>', 'lines': [3, 3]}
 TEXT = '2028年，工业产值超过137万元，同比增长4.3%。'
@@ -143,19 +138,6 @@ def test_parent_offsets_t_text_and_inputs_are_preserved_without_quantity_convers
     assert result['controls'] == []
 
 
-def test_cjk_dispatch_and_public_controlled_chain_keep_two_facts_and_execute_native_comparison():
-    parsed = read_cjk_narrative(TEXT, SOURCE)
-    assert parsed['complete'] and len(parsed['facts']) == 2
-    required = compile_markdown(TEXT, sample_id='invented-cjk-quantities')
-    candidate = read_candidate_markdown(TEXT, sample_id='invented-cjk-quantities')
-    assert len(required['business']) == len(candidate['business']) == 2
-    result = grade_layers(required, candidate)
-    assert result['layers']['T']['score'] == 100
-    assert result['layers']['B']['denominator'] == 2
-    assert result['layers']['B']['score'] == result['layers']['L']['score'] == 100
-    assert result['publishable'] and not result['blockers']
-    assert result['semantic_comparison']['decisions']['B']['equivalent']
-    assert result['semantic_comparison']['decisions']['L']['equivalent']
 
 
 def test_expected_requirement_graph_keeps_two_measurements_and_their_relation_sources():

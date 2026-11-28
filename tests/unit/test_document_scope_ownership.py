@@ -4,10 +4,12 @@ from copy import deepcopy
 
 import pytest
 
-from moparse_eval.document_ast_comparison import _without_grammar_analysis
-from moparse_eval.expected_report import validate_evidence
-from moparse_eval.requirement_graph import compile_requirement_graph, evaluation_projection, validate_requirement_graph
-from moparse_eval.three_layer import grade_layers, read_candidate_markdown
+from moparse_eval.document_requirements import _without_grammar_analysis
+from moparse_eval.requirement_graph import (
+    compile_requirement_graph,
+    evaluation_projection,
+    validate_requirement_graph,
+)
 from tests.unit.test_cjk_circumstance_contract import authored
 
 BODY = 'The archive retains security code 004721 for the retired issue.'
@@ -21,25 +23,6 @@ def production(tmp_path):
     return original, graph, evaluation_projection(graph)
 
 
-@pytest.mark.parametrize('text', [BODY, BODY.replace('retains ', 'retains\n\n'),
-                                BODY.replace('004721', '004721.0')])
-def test_source_split_or_numeric_rewrite_cannot_change_the_single_parent_requirement(tmp_path, text):
-    _, graph, required = production(tmp_path)
-    before = deepcopy(required)
-    result = grade_layers(required, read_candidate_markdown('# Terms\n\n' + text, sample_id=required['sample_id']))
-    assert required == before
-    assert result['layers']['B']['denominator'] == result['layers']['L']['denominator'] == 1
-    assert [r['id'] for r in result['outcomes'] if r['layer'] == 'L'] == ['L:content:0']
-    assert result['layers']['L']['numerator'] == 1
-    expected_business = 'unresolved' if '004721.0' in text else 'correct'
-    assert [r['outcome'] for r in result['outcomes'] if r['layer'] == 'B'] == [expected_business]
-    if expected_business == 'correct':
-        validate_evidence(result)
-    else:
-        with pytest.raises(ValueError):
-            validate_evidence(result)
-    assert graph['comparison_coverage']['content_relation_ownership']
-    assert 'statement_parent_scope_single_vote' in graph['comparison_coverage']['required_capabilities']
 
 
 @pytest.mark.parametrize('kind', ['heading_parent', 'heading_membership', 'heading_order',
@@ -76,20 +59,3 @@ def test_parent_responsibility_needs_both_endpoints_and_its_actual_source(tmp_pa
     retained = _without_grammar_analysis(changed, graph['source_form_requirements'])
     assert edge in retained['relations']
     assert not retained['content_relation_ownership']
-
-
-@pytest.mark.parametrize('mutation', ['owner_source', 'owner_parent', 'counted_relation'])
-def test_ownership_ledger_and_final_evidence_are_recomputed_not_trusted(tmp_path, mutation):
-    original, graph, _ = production(tmp_path)
-    proof = graph['comparison_coverage']['content_relation_ownership'][0]['owners'][0]
-    if mutation == 'owner_source':
-        proof['source']['text_span'][0] += 1
-    elif mutation == 'owner_parent':
-        proof['scope'] = ['Elsewhere']
-    else:
-        proof['counted_relation_id'] = 'L:content:9'
-    with pytest.raises(ValueError, match='comparison responsibility coverage'):
-        validate_requirement_graph(graph, expected=original)
-    required = evaluation_projection(graph)
-    with pytest.raises(ValueError, match='fixed comparison responsibility'):
-        grade_layers(required, read_candidate_markdown('# Terms\n\n' + BODY, sample_id=required['sample_id']))

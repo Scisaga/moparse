@@ -21,8 +21,9 @@ _DATED_FIELD = re.compile(rf"({DATE_PATTERN}|{YEAR})(?:[，,]\s*([^:：]+))?\s*[
 _PAIR = re.compile(r"^\s*([^:：=]+?)\s*[:：=]\s*(.*)$", re.S)
 _INTRO = re.compile(r"各[項项]分[別别]列示|列[說说]明\s*[:：]|Columns?\s*[:：]", re.I)
 _AMOUNT = re.compile(r"金[額额]|Amount", re.I)
-_SHARE = re.compile(r"[佔占][^、;；。\n（）()]*?比|[佔占]比|Share|Ratio|Percentage|比例", re.I)
-_CHANGE = re.compile(r"(?:金[額额]|[佔占][^、，,;；。\n（）():：]*?比(?:重)?)(?:同比|按年)(?:[變变][動动]|[變变]化|增[減减])|(?:Amount\s+)?(?:YoY|year.on.year)(?:\s+change)?", re.I)
+_SHARE = re.compile(r"[佔占][^、;；。\n（）()]*?比|[佔占]比|Share|Ratio|Percentage|比例|毛利率", re.I)
+_CHANGE = re.compile(r"(?:金[額额]|[佔占][^、，,;；。\n（）():：]*?比(?:重)?)(?:同比|按年)(?:[變变][動动]|[變变]化|增[減减])|"
+                     r"(?:(?:同比|按年)金[額额]|毛利率)[變变][動动]|(?:Amount\s+)?(?:YoY|year.on.year)(?:\s+change)?", re.I)
 _UNIT_CAPTION = re.compile(r"(?:(?:金[額额])?(?:單位|单位)|Units?)\s*[:：=]\s*([^。;；\n]+)", re.I)
 _BASIS = re.compile(r"截至[^。;；\n]*?(?:止年度|年度)|[於于]\d{1,2}月\d{1,2}日")
 _UNIT = re.compile(r"(?:人民[幣币]|美元|港元|港[幣币]|歐元|欧元|日元|RMB|CNY|USD|HKD|EUR|JPY)?\s*(?:百萬|百万|千萬|千万|億|亿|萬|万|百|千)?(?:元|股|人|件|噸|吨)|[%‰]|[個个]?百分[點点]|percentage\s+points?|萬元|万元", re.I)
@@ -484,7 +485,20 @@ def read_compact_requirements(text: str, source: dict[str, Any], *, schema: dict
                 _atom(result, text, source, start + pair.start(1), start + pair.end(1), "label")
                 values = [(start + pair.start(2), start + pair.end(2), bound[0])]
             for value_start, value_end, column in values:
+                printed_start = value_start
+                direction = None
+                if column['kind'] == 'change':
+                    direction = re.fullmatch(r'(上升|下降)\s*(\d+(?:\.\d+)?)\s*(?:[個个]?百分[點点]|%)[。.]?\s*',
+                                             text[value_start:value_end])
+                if direction:
+                    origin = _source(source, [value_start, value_start + direction.end(1)])
+                    _atom(result, text, source, value_start, value_start + direction.end(1), 'change_direction')
+                    value_start += direction.start(2)
                 value, unit, value_proof = _value(text, value_start, value_end, column.get("unit"), result, source)
+                if direction:
+                    printed_end = value_proof['source']['text_span'][1] - source.get('text_span', [0])[0]
+                    value_proof['source'] = _source(source, [printed_start, printed_end])
+                    value_proof['raw_value'] = text[printed_start:printed_end]
                 consumed_columns.add(column["id"])
                 if not value:
                     result["blockers"].append({"reason": "compact_declared_value_unavailable", "source": value_proof["source"],
@@ -513,6 +527,9 @@ def read_compact_requirements(text: str, source: dict[str, Any], *, schema: dict
                         if period_column and period_column.get("period_source"):
                             qualifier_sources[key] = copy.deepcopy(period_column["period_source"])
                 qualifier_sources.update(value_proof["qualifier_sources"])
+                if direction:
+                    q['change_direction'] = 'increase' if direction[1] == '上升' else 'decrease'
+                    qualifier_sources['change_direction'] = origin
                 qualifier_sources.update(_unit_sources(unit, qualifier_sources.get("unit")))
                 qualifier_sources = {key: origin for key, origin in qualifier_sources.items() if key in q}
                 qualifier_aliases = []

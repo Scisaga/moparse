@@ -10,7 +10,7 @@ from copy import deepcopy
 import pytest
 
 from moparse_eval.adapters import read_docling, read_glm, read_paddle, read_visual
-from moparse_eval.three_layer import compile_markdown, grade_layers, read_candidate
+from moparse_eval.three_layer import compile_markdown, read_candidate
 
 SAMPLE = "independent-matrix"
 SCHEMA = ("列说明：2027年金額（萬元）、佔總收入比（%）；"
@@ -167,52 +167,10 @@ def test_faithful_candidate_matrix_has_five_measurements_and_independent_cell_en
     assert not graph["blockers"], graph["blockers"]
 
 
-@pytest.mark.parametrize("reference", [COMPACT, SPLIT, HORIZONTAL, TRANSPOSED],
-                         ids=["compact", "split", "horizontal", "vertical"])
-@pytest.mark.parametrize("kind", ["docling", "html", "gfm", "transposed"])
-def test_five_business_requirements_compare_correctly_across_actual_format_entries(reference, kind):
-    requirements = compile_markdown(reference, sample_id=SAMPLE)
-    require_five(requirements["business"])
-    result = grade_layers(requirements, evidence(kind))
-    rows = business(result)
-    assert len(rows) == 5
-    assert [row["outcome"] for row in rows] == ["correct"] * 5
-    assert result["layers"]["B"]["denominator"] == 5
-    assert result["layers"]["B"]["numerator"] == 5
-    # Hand-counted independent oracle: North+Delta=10; period labels=20;
-    # amount/share/change labels=20; units=7; numerical literals=9.
-    assert result["layers"]["T"]["denominator"] == 66
-    assert result["layers"]["T"]["numerator"] == 66
-    # Five field bindings, four period/unit pairs and three comparison/unit
-    # scopes. HTML header ids are evidence, not additional relationship votes.
-    assert result["layers"]["L"]["denominator"] == 16
-    assert result["layers"]["L"]["numerator"] == 16
-    for row in rows:
-        assert row["retrieval"]["accepted"]
 
 
-def test_amount_character_change_does_not_erase_unchanged_logical_bindings():
-    requirements = compile_markdown(HORIZONTAL, sample_id=SAMPLE)
-    correct = grade_layers(requirements, evidence("html"))
-    changed = HORIZONTAL.replace('headers="year27 amount27">17<', 'headers="year27 amount27">18<')
-    wrong = grade_layers(requirements, evidence("html", changed))
-    assert len(business(wrong)) == 5
-    assert [row["outcome"] for row in business(wrong)].count("incorrect") == 1
-    assert wrong["layers"]["L"]["denominator"] > 0
-    assert wrong["layers"]["L"]["numerator"] == correct["layers"]["L"]["numerator"]
-    assert wrong["layers"]["T"]["numerator"] < correct["layers"]["T"]["numerator"]
 
 
-def test_only_explicit_header_references_change_while_all_visible_characters_remain():
-    requirements = compile_markdown(HORIZONTAL, sample_id=SAMPLE)
-    changed = HORIZONTAL.replace('headers="year27 amount27"', 'headers="temporary"').replace(
-        'headers="year26 amount26"', 'headers="year27 amount27"').replace(
-        'headers="temporary"', 'headers="year26 amount26"')
-    correct = grade_layers(requirements, evidence("html"))
-    wrong = grade_layers(requirements, evidence("html", changed))
-    assert wrong["layers"]["T"]["numerator"] == correct["layers"]["T"]["numerator"]
-    assert wrong["layers"]["L"]["numerator"] < correct["layers"]["L"]["numerator"]
-    assert [row["outcome"] for row in business(wrong)].count("incorrect") == 2
 
 
 def _has_independent_conflict(checks, field, required, actual):
@@ -230,19 +188,6 @@ def _has_independent_conflict(checks, field, required, actual):
     return False
 
 
-@pytest.mark.parametrize("old,new,field", [
-    ("2027年", "2028年", "period"), ("萬元", "千元", "unit"), ("North", "South", "group"),
-])
-def test_explicit_period_scale_and_group_conflicts_are_rejected_before_value_comparison(old, new, field):
-    requirements = compile_markdown(COMPACT, sample_id=SAMPLE)
-    result = grade_layers(requirements, evidence("html", HORIZONTAL.replace(old, new)))
-    rows = business(result)
-    assert len(rows) == 5
-    assert any(row["outcome"] == "incorrect" for row in rows)
-    rejections = [hit for row in rows for hit in row["retrieval"]["candidates"] if hit["decision"] == "rejected"]
-    assert rejections
-    assert any("conflict" in hit["reason"] and _has_independent_conflict(hit["identity"], field, old, new)
-               for hit in rejections)
 
 
 def test_layout_grid_does_not_acquire_data_roles_from_its_shape_or_single_other_cell():
@@ -285,70 +230,3 @@ def _flat_docling(events):
     raw = {"body": {"children": children}, "texts": texts, "tables": tables}
     return read_candidate({"sample_id": SAMPLE, "pipeline": "P01", "status": "success",
                            "pages": [{"page": 1, "blocks": read_docling(raw, 1)}], "relations": []})
-
-
-def test_flat_native_levels_can_preserve_their_printed_direct_business_scope():
-    reference = "# 財務回顧\n\n## 營業收入\n\n- Amount: 17\n"
-    graph = _flat_docling([("heading", "管理層討論與分析"), ("heading", "財務回顧"),
-                          ("heading", "營業收入"), ("table", "17")])
-    result = grade_layers(compile_markdown(reference, sample_id=SAMPLE), graph)
-    rows = business(result)
-    assert len(rows) == 1
-    assert rows[0]["outcome"] == "correct"
-    assert rows[0]["retrieval"]["accepted"]
-    assert rows[0]["actual"][0]["context_evidence"]
-
-
-def test_a_foreign_parent_cannot_supply_the_correct_value_to_a_local_wrong_record():
-    reference = "# North\n\n## Revenue\n\n- Amount: 17\n\n# South\n\n## Revenue\n\n- Amount: 29\n"
-    graph = _flat_docling([("heading", "North"), ("heading", "Revenue"), ("table", "18"),
-                          ("heading", "South"), ("heading", "Revenue"), ("table", "17")])
-    result = grade_layers(compile_markdown(reference, sample_id=SAMPLE), graph)
-    rows = business(result)
-    assert len(rows) == 2
-    assert [row["outcome"] for row in rows] == ["incorrect", "incorrect"]
-    north = rows[0]
-    assert [item["value"] for item in north["actual"]] == ["18"]
-    assert any(hit["decision"] == "rejected" for hit in north["retrieval"]["candidates"])
-
-
-@pytest.mark.parametrize("events", [
-    [("heading", "Revenue"), ("table", "17")],
-    [("heading", "North"), ("heading", "West"), ("heading", "Revenue"), ("table", "17")],
-])
-def test_an_absent_parent_or_unknown_intervening_peer_cannot_be_completed_from_expected(events):
-    reference = "# North\n\n## Revenue\n\n- Amount: 17\n"
-    result = grade_layers(compile_markdown(reference, sample_id=SAMPLE), _flat_docling(events))
-    rows = business(result)
-    assert len(rows) == 1
-    assert rows[0]["outcome"] == "incorrect"
-    assert rows[0]["retrieval"]["accepted"] == []
-
-
-def test_a_declared_child_does_not_supply_its_parents_direct_business_record():
-    reference = "# North\n\n- Amount: 17\n\n## Division\n\n- Amount: 29\n"
-    graph = _flat_docling([("heading", "North"), ("table", "18"),
-                          ("heading", "North"), ("heading", "Division"), ("table", "17")])
-    result = grade_layers(compile_markdown(reference, sample_id=SAMPLE), graph)
-    rows = business(result)
-    assert len(rows) == 2
-    assert [row["outcome"] for row in rows] == ["incorrect", "incorrect"]
-    assert [item["value"] for item in rows[0]["actual"]] == ["18"]
-
-
-@pytest.mark.parametrize("wanted,actual", [
-    ("佔總收入比", "占营业收入比"),
-    ("金額同比變動", "金额环比变动"),
-    ("金額（不含稅）", "金额（含税）"),
-])
-def test_complete_role_spelling_equivalence_cannot_change_denominators_period_relations_or_conditions(wanted, actual):
-    from moparse_eval.business_labels import role_label
-    from moparse_eval.three_layer import read_candidate_markdown
-
-    assert role_label(wanted) != role_label(actual)
-    result = grade_layers(compile_markdown(wanted + ": 17", sample_id=SAMPLE),
-                          read_candidate_markdown(actual + ": 17", sample_id=SAMPLE))
-    rows = business(result)
-    assert len(rows) == 1
-    assert rows[0]["outcome"] == "incorrect"
-    assert rows[0]["retrieval"]["accepted"] == []

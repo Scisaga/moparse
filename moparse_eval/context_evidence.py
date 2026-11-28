@@ -12,11 +12,11 @@ from __future__ import annotations
 import copy
 import re
 from collections import defaultdict
+from math import isfinite
 from typing import Any
 
 from .matrix_evidence import read_matrix
-from .native_relations import HEADING_SCOPE_EVIDENCE, heading_evidence
-from .representations import visible_text
+from .native_relations import HEADING_SCOPE_EVIDENCE, heading_evidence, native_visible_text
 
 FURNITURE = {"header", "footer", "page_header", "page_footer", "page_number"}
 MEDIA = {"image", "picture", "image_body", "chart", "chart_body", "figure"}
@@ -26,7 +26,7 @@ PROSE_VERB = re.compile(r"\b(?:shows?|lists?|presents?|describes?|illustrates?|c
 
 
 def _text(block: dict[str, Any]) -> str:
-    return visible_text(block.get("text", ""), block.get("text_format", "plain")).strip()
+    return native_visible_text(block).strip()
 
 
 def _source(block: dict[str, Any], position: int, page: Any = None) -> dict[str, Any]:
@@ -58,6 +58,196 @@ def _caption_candidate(block: dict[str, Any]) -> bool:
         return bool(text)
     return bool(NUMBERED_CAPTION.fullmatch(text) and len(text) <= 180
                 and not re.search(r"[。！？!?;；]", text) and not PROSE_VERB.search(text))
+
+
+def refers_to_this_table(text):
+    return bool(re.search(r'附[注註]', text) and re.search(r'本(?:[合併并綜综汇彙总總簡简要財财務务]{0,10}[报報])?表', text))
+
+
+def native_rectangle(block, page):
+    """Return same-page native coordinates increasing rightward and downward."""
+    box = block.get('bbox')
+    if page is None or block.get('bbox_page') != page or block.get('provenance_pages', [page]) != [page]:
+        return None
+    origin = block.get('coordinate_origin')
+    if isinstance(box, dict):
+        if box.get('coord_origin', origin) != origin:
+            return None
+        values = [box.get(key) for key in ('l', 't', 'r', 'b')]
+    elif isinstance(box, (list, tuple)) and len(box) == 4:
+        values = box
+    else:
+        return None
+    if origin not in {'TOPLEFT', 'BOTTOMLEFT'} or any(type(x) not in (float, int) or not isfinite(x) for x in values):
+        return None
+    left, top, right, bottom = values
+    if origin == 'BOTTOMLEFT':
+        top, bottom = -top, -bottom
+    return [left, top, right, bottom] if left < right and top < bottom else None
+
+
+def context_geometry(record, block, page):
+    rectangle = native_rectangle(block, page)
+    if rectangle and block.get('coordinate_system'):
+        record['geometry'] = {'page': page, 'box': rectangle, 'system': block['coordinate_system'],
+                              'parent': block.get('native_parent') or block.get('parent_id')}
+
+
+_CARD_VALUE = re.compile(r"[~≈]?\s*\d+(?:,\d{3})*(?:\.\d+)?\s*(?:[%％‰]|mn|bn|million|billion)\+?", re.I)
+
+
+def printed_card_fields(contexts):
+    """Read same-column value and label pairs in a repeated native arrangement."""
+    records = contexts["by_block"]
+
+    def pairs(run):
+        values = [event for event in run if _CARD_VALUE.fullmatch(event["text"])]
+        labels = [event for event in run if 3 <= len(event["text"]) <= 90
+                  and event["text"][0].isalpha() and not re.search(r"[.!?。！？:：;；\n]", event["text"])]
+        edges = defaultdict(list)
+        claims = defaultdict(int)
+        for value in values:
+            vg = records[value["source"]["block"]]["geometry"]
+            x, top, right, bottom = vg["box"]
+            for label in labels:
+                lg = records[label["source"]["block"]]["geometry"]
+                y, label_top, label_right, _ = lg["box"]
+                tolerance = min(bottom - top, right - x) / 3
+                if (all(vg[key] == lg[key] for key in ("page", "system", "parent"))
+                        and abs(x - y) <= tolerance and label_right > x
+                        and 0 <= label_top - bottom <= 2 * (bottom - top)):
+                    edges[value["source"]["block"]].append(label)
+                    claims[label["source"]["block"]] += 1
+        located = [(value, matches[0]) for value in values
+                   if len(matches := edges[value["source"]["block"]]) == 1
+                   and claims[matches[0]["source"]["block"]] == 1]
+        for value, label in located:
+            geometry = records[value["source"]["block"]]["geometry"]
+            x, top, right, bottom = geometry["box"]
+            peers = [other["source"] for other, _ in located if other is not value
+                     and (box := records[other["source"]["block"]]["geometry"]["box"])
+                     and max(top, box[1]) < min(bottom, box[3]) and (right < box[0] or box[2] < x)]
+            if peers:
+                yield label, value, {"method": "same_column_label_and_value_in_repeated_card_row",
+                    "label_geometry": records[label["source"]["block"]]["geometry"],
+                    "value_geometry": geometry, "neighboring_value_sources": peers}
+
+    run = []
+    for event in contexts["events"]:
+        record = records[event["source"]["block"]]
+        if (event["type"] != "ordinary_content" or not event.get("text") or not record.get("geometry")
+                or run and event["source"]["page"] != run[-1]["source"]["page"]):
+            yield from pairs(run)
+            run = []
+        if event["type"] == "ordinary_content" and event.get("text") and record.get("geometry"):
+            run.append(event)
+    yield from pairs(run)
+
+
+def _native_header_unit_owners(blocks, by_block):
+    """Bind an explicit unit printed at one table's top edge on the same native page."""
+    from math import isfinite
+    from .record_ast import read_record_unit_declaration
+
+    def physical_box(block, page):
+        box = block.get('bbox')
+        if (not isinstance(box, dict) or page is None or block.get('bbox_page') != page
+                or block.get('provenance_pages') != [page]):
+            return None
+        origin = box.get('coord_origin')
+        if origin not in {'TOPLEFT', 'BOTTOMLEFT'} or origin != block.get('coordinate_origin'):
+            return None
+        keys = ['l', 't', 'r', 'b']
+        if any(type(box.get(k)) not in (float, int) or not isfinite(box[k]) for k in keys):
+            return None
+        left, top, right, bottom = (box[k] for k in keys)
+        if origin == 'BOTTOMLEFT':
+            top, bottom = -top, -bottom
+        if left >= right or top >= bottom:
+            return None
+        return left, top, right, bottom
+
+    by_page = defaultdict(list)
+    for block, page in blocks:
+        if block.get('cells'):
+            by_page[page].append(block)
+    proposals = defaultdict(list)
+    for unit, page in blocks:
+        if unit.get('kind') not in {'text', 'table_caption', 'figure_title'}:
+            continue
+        literal = unit.get('text')
+        source = by_block[unit['id']]['source']
+        declaration = read_record_unit_declaration(literal, source) if isinstance(literal, str) else None
+        if not declaration or declaration['labels']:
+            continue
+        unit_box = physical_box(unit, page)
+        if not unit_box or not unit.get('native_parent'):
+            continue
+        left, top, right, bottom = unit_box
+        height = bottom - top
+        owners = []
+        for table in by_page[page]:
+            rectangle = physical_box(table, page)
+            if (not rectangle or unit['native_parent'] != table.get('native_parent')
+                    or not unit.get('coordinate_system') or unit['coordinate_system'] != table.get('coordinate_system')
+                    or not unit.get('page_dimensions') or unit['page_dimensions'] != table.get('page_dimensions')
+                    or unit['coordinate_origin'] != table['coordinate_origin']):
+                continue
+            tleft, ttop, tright, _ = rectangle
+            # A rounded native box may overlap a table border by a fraction of
+            # one printed line. The full unit must lie above that first row.
+            if tleft <= left < right <= tright and top < ttop and abs(bottom-ttop) <= height/4:
+                owners.append(table)
+        if len(owners) != 1:
+            continue
+        table, = owners
+        pair = [by_block[b['id']] for b in (unit, table)]
+        if (pair[0]['segment'] != pair[1]['segment'] or pair[0]['heading_path'] != pair[1]['heading_path']
+                or any(c['conflicts'] or c['scope_disagreements'] for c in pair)):
+            continue
+        proposals[table['id']].append((unit, {'text': literal, 'source': source, 'table_source': pair[1]['source'],
+             'unit_bbox': unit['bbox'], 'table_bbox': table['bbox'], 'method': 'explicit_unit_at_native_table_header'}))
+    for table, candidates in proposals.items():
+        if len(candidates) == 1:
+            unit, proof = candidates[0]
+            by_block[table]['header_unit'] = proof
+            by_block[unit['id']]['header_unit_table'] = proof['table_source']
+
+
+def _table_note_owners(blocks, by_block):
+    """Bind a declared note to its immediately preceding, locally titled table."""
+    for (caption, p1), (table, p2), (note, p3) in zip(blocks, blocks[1:], blocks[2:]):
+        if p1 != p2 or p2 != p3 or not table.get('cells'):
+            continue
+        title = _text(caption)
+        from .record_ast import read_record_unit_declaration
+
+        if read_record_unit_declaration(title, {}):
+            # The caption gives the units for this physical table. Its text
+            # cannot replace the surrounding heading as the table's name.
+            continue
+        title_names_table = bool((re.fullmatch(r'[\u3400-\u9fff（）()A-Za-z0-9 ]{1,80}表', title)
+                                  or NUMBERED_CAPTION.fullmatch(title)) and not PROSE_VERB.search(title))
+        note_text = _text(note)
+        note_header = any(re.fullmatch(r'附[注註]|Notes?', (c.get('text') or '').strip(), re.I)
+                          for c in table['cells'] if c.get('row') == 0)
+        textual_note = note.get('kind') == 'text' and note_header and refers_to_this_table(note_text)
+        if not (textual_note or note.get('kind') in {'vision_footnote', 'table_footnote'}):
+            continue
+        if not (_caption_candidate(caption) or title_names_table and
+                (caption.get('kind') == 'figure_title' or _heading(caption) is not None
+                 or textual_note and caption.get('kind') == 'text')):
+            continue
+        evidence = [by_block[b['id']] for b in (caption, table, note)]
+        parents = {b['parent_id'] for b in (caption, table, note) if b.get('parent_id')}
+        if len(parents) > 1 or len({e['segment'] for e in evidence}) != 1 or any(e['conflicts'] for e in evidence):
+            continue
+        owner = {'title': title, 'title_source': evidence[0]['source'], 'table_source': evidence[1]['source'],
+                 'note_source': evidence[2]['source'], 'method': 'printed_note_refers_to_the_named_table' if textual_note
+                 else 'same_page_caption_table_and_declared_note'}
+        evidence[2]['table_note_owner'] = owner
+        evidence[0]['table_caption_owner'] = evidence[1]['source']
+        evidence[1]['local_table_title'] = {'text': title, 'source': evidence[0]['source']}
 
 
 def _domains(text: str) -> set[str]:
@@ -111,7 +301,14 @@ def _flat_heading_paths(result: dict[str, Any], blocks: list[tuple[dict[str, Any
                     active["boundary"]["run_stop"] = boundary
             active, run_open, segment = None, False, record["segment"]
         heading = heading_by_block.get(block["id"])
-        if heading is not None:
+        if heading is not None and not heading["text"]:
+            if active is not None:
+                stop = {"reason": "empty_heading", "source": source}
+                active["boundary"]["scope_stop"] = stop
+                if active["boundary"]["run_stop"] is None:
+                    active["boundary"]["run_stop"] = stop
+            active, run_open = None, False
+        elif heading is not None:
             if not run_open:
                 if active is not None:
                     active["boundary"]["scope_stop"] = {"reason": "next_actual_heading", "source": source}
@@ -264,17 +461,19 @@ def read_contexts(observation: dict[str, Any]) -> dict[str, Any]:
     segment = 0
     segment_heading_start = 0
     last_document_title = None
+    list_stack, list_span = [], None
     for index, (block, _page) in enumerate(blocks):
         ident, text, kind = block["id"], _text(block), block.get("kind", "text")
         source = sources[ident]
         heading = _heading(block)
-        new_document = (kind in {"document_boundary", "new_document"} or block.get("document_start") is True
-                        or kind == "doc_title" and last_document_title is not None and text != last_document_title)
+        explicit_document = kind in {"document_boundary", "new_document"} or block.get("document_start") is True
+        new_document = explicit_document or kind == "doc_title" and last_document_title is not None and text != last_document_title
         if new_document:
             segment += 1
             segment_heading_start = len(result["heading_events"])
             heading_stack = []
-            result["events"].append({"type": "document_boundary", "source": source, "segment": segment})
+            result["events"].append({"type": "document_boundary", "source": source, "segment": segment,
+                                     "boundary_origin": "explicit" if explicit_document else "consecutive_native_document_titles"})
             if result["heading_events"]:
                 result["heading_events"][-1]["display_end"] = {"reason": "explicit_document_boundary", "source": source}
         if kind == "doc_title" and text:
@@ -297,8 +496,6 @@ def read_contexts(observation: dict[str, Any]) -> dict[str, Any]:
                     heading_stack.pop()
             if text:
                 heading_stack.append(event)
-            else:
-                heading_stack = []
             result["heading_events"].append(event)
             result["events"].append(event)
         else:
@@ -306,6 +503,21 @@ def read_contexts(observation: dict[str, Any]) -> dict[str, Any]:
                           "page_furniture" if kind in FURNITURE else "ordinary_content")
             result["events"].append({"type": event_type, "text": text if event_type != "table" else "",
                                      "source": source, "segment": segment})
+            if kind in {"figure_title", "figure_caption", "image_caption"}:
+                result["events"][-1]["native_role"] = kind
+        band = block.get("public_list_span")
+        if block.get("public_syntax_kind") == "item" and band:
+            list_parents = block.get("public_list_parents", [])
+            list_stack = list_stack[:len(list_parents)] if band == list_span else []
+            if [entry[0] for entry in list_stack] == list_parents:
+                result["events"][-1]["public_list"] = {"span": list(band),
+                    "parent_block": list_stack[-1][1] if list_stack else None}
+                list_stack.append((text, ident))
+            else:
+                list_stack.clear()
+            list_span = band
+        else:
+            list_stack, list_span = [], None
         current = heading_stack[-1] if heading_stack else None
         evidence = [{"text": event["text"], "source": event["source"], "role": "heading",
                      "event_id": event["id"], "method": "actual_heading_role_and_sequence"} for event in heading_stack]
@@ -319,6 +531,7 @@ def read_contexts(observation: dict[str, Any]) -> dict[str, Any]:
                          "method": "actual_heading_scope" if current else "no_declared_heading"},
             "status": "bound" if current else "unknown",
         }
+        context_geometry(result["by_block"][ident], block, source["page"])
     if result["heading_events"] and result["heading_events"][-1]["display_end"] is None:
         result["heading_events"][-1]["display_end"] = {"reason": "end_of_saved_input", "source": None}
     # Preserve real sequence boundaries for each block, including peer/sibling
@@ -424,6 +637,15 @@ def read_contexts(observation: dict[str, Any]) -> dict[str, Any]:
             record["conflicts"].append({"reason": "opposing_explicit_scope_and_measurement_roles",
                 "scope_sources": copy.deepcopy(record["context_evidence"]), "measurement_sources": indicators})
             record["status"] = "conflict"
+    _table_note_owners(blocks, result["by_block"])
+    _native_header_unit_owners(blocks, result["by_block"])
+    from .page_continuity import read_page_bands, read_page_continuations, running_chapters
+
+    if bands := read_page_bands(blocks, result["by_block"]):
+        if continuations := read_page_continuations(blocks, result["by_block"], bands):
+            result["page_continuations"] = continuations
+        if chapters := running_chapters(bands, blocks, result["by_block"]):
+            result["running_chapters"] = chapters
     for record in result["by_block"].values():
         if record["conflicts"]:
             result["issues"].append({"category": "candidate_ambiguity", "reason": "candidate_context_conflict",

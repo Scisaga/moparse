@@ -15,6 +15,9 @@ from .matrix_evidence import MEASUREMENT, YEAR, _compose_unit, _printed_qualifie
 from .measurement_evidence import read_measurement_literal, read_unit_token
 
 _SEPARATOR = re.compile(r" / ")
+_REFERENCE_COLUMN = re.compile(r'(?:执行|執行|适用|適用|引用|参考|參考)?[标標][准準]|'
+                               r'(?:(?:applicable|reference|test)\s+)?(?:standard|specification)', re.I)
+_REFERENCE_TITLE = re.compile(r'《[^《》。；;]+》[^;；。]*|[A-Z]{2,8}[- ]?\d[\d.\-]*(?:\s+(?:Table|Section)\s+\d+)?')
 _COMPARISON = re.compile(r"金[額额]同比[變变][動动]|同比|按年|YoY|year.over.year", re.I)
 _PERIOD_ROLE = re.compile(r"\s*(From(?:_period)?|To(?:_period)?|本年|上年|上期|本期|從|从|自|至)\s*[:：]\s*(.+)\s*", re.I)
 
@@ -270,7 +273,10 @@ def read_header_path_requirements(text: str, source: dict[str, Any], *, scope: t
                     conflicts.append(key)
                 else:
                     q[key], q_sources[key] = value, node["sources"].get(key)
-        if len(labels) == 1 and labels[0][1] and MEASUREMENT.search(labels[0][0]):
+        a, b = field["value"]
+        printed_reference = (len(columns) == len(labels) == 1 and labels[0][1] and not q
+                             and _REFERENCE_COLUMN.fullmatch(labels[0][0]) and _REFERENCE_TITLE.fullmatch(text[a:b]))
+        if len(labels) == 1 and labels[0][1] and (MEASUREMENT.search(labels[0][0]) or printed_reference):
             attribute, attribute_source = labels[0]
             subject = row[-1]["text"]
         elif (labels and columns[-1]["label"] and columns[-1]["qualifiers"].keys() >= {"unit"}
@@ -296,8 +302,9 @@ def read_header_path_requirements(text: str, source: dict[str, Any], *, scope: t
             _pending(result, "header_path_metric_roles_ambiguous" if labels else "header_path_row_metric_unproven", text, source, start, end)
             _atom(result, text, source, *field["value"], "pending_requirement")
             continue
-        a, b = field["value"]
         measured = _value(text[a:b], _source(source, a, b))
+        if printed_reference:
+            measured.update(matched=True, value=text[a:b], value_span=[0, b-a], sources={'value': _source(source, a, b)})
         if not measured["matched"]:
             _pending(result, "header_path_scalar_syntax_unsupported", text, source, start, end, attribute=attribute)
             _atom(result, text, source, a, b, "pending_requirement")

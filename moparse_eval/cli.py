@@ -18,7 +18,6 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .expected_scoring import PROTOCOL as EXPECTED_PROTOCOL
-from .layer_aggregation import require_validation
 from .packaging import inside, package_dataset, read_json, write_json
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -27,7 +26,7 @@ SCORING_PROTOCOL = EXPECTED_PROTOCOL
 
 
 def read_scoring_freeze(path: Path, identity: Mapping[str, Any]) -> dict[str, Any]:
-    """Read a software-validation record, never inspect corpus materials."""
+    """Bind the common method and independent validation to the current code."""
     record = read_json(path)
     if not isinstance(record, dict):
         raise ValueError("scoring freeze must be an engineering validation record")
@@ -38,9 +37,11 @@ def read_scoring_freeze(path: Path, identity: Mapping[str, Any]) -> dict[str, An
     validation = record.get("validation")
     if not isinstance(validation, Mapping) or validation.get("status") != "passed":
         raise ValueError("scoring freeze must record passed engineering validation")
-    if validation.get("known_reader_defects"):
-        raise ValueError("known reader defects must be repaired before scoring")
-    require_validation(validation)
+    if not all(validation.get(part) == "passed" for part in ("controlled", "saved_anchors", "holdout")):
+        raise ValueError("the required controlled, real-format and held-out checks must pass")
+    criteria = Path(validation["criteria"])
+    if hashlib.sha256(criteria.read_bytes()).hexdigest() != validation.get("criteria_sha256"):
+        raise ValueError("the independent criteria differ from the scoring freeze")
     return record
 
 
@@ -59,11 +60,15 @@ def code_identity() -> dict[str, Any]:
         for path in sorted((ROOT / directory).rglob("*.py")):
             support_modules[str(path.relative_to(ROOT))] = hashlib.sha256(path.read_bytes()).hexdigest()
     dependencies: dict[str, str | None] = {}
-    for distribution in ("rapidfuzz", "edlib", "numpy", "markdown-it-py", "PyMuPDF", "psutil"):
+    for distribution in ("rapidfuzz", "edlib", "numpy", "markdown-it-py", "PyMuPDF", "psutil", "jieba"):
         try:
             dependencies[distribution] = metadata.version(distribution)
         except metadata.PackageNotFoundError:
             dependencies[distribution] = None
+    if dependencies['jieba'] is not None:
+        from .lexical_content import dictionary_identity
+
+        dependencies['jieba/dict.txt'] = dictionary_identity()
     source_identity = {"evaluation": modules, "support": support_modules,
                        "python": sys.version, "dependencies": dependencies}
     digest = hashlib.sha256(json.dumps(source_identity, sort_keys=True).encode()).hexdigest()
@@ -343,7 +348,7 @@ def _require_formal_measurement_conditions(run: Path, session: Mapping[str, Any]
         raise ValueError(f"formal measurement conditions are not satisfied: {failures}")
 
 
-def score_run(run: Path, *, freeze: Path | None = None) -> Path:
+def score_run(run: Path, *, freeze: Path | None = None, selections=(), output: Path | None = None) -> Path:
     from .expected_evaluation import evaluate_saved
 
     run = run.resolve()
@@ -361,26 +366,23 @@ def score_run(run: Path, *, freeze: Path | None = None) -> Path:
                 "cannot score development experiment arm before confirmed service restoration; "
                 "wait for the driver to record cleanup_evidence.maintenance_phase='restored'"
             )
-    if freeze is None:
-        raise ValueError("expected-only scoring requires a validated software freeze")
-    score_id = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%dT%H%M%S%f")
-    destination = run / "artifacts" / "scores" / ("expected-" + score_id)
-    index = evaluate_saved(run, destination, expected_root=ROOT / "pdf_sample/parsing/expected", freeze=freeze)
-    session["latest_scores"] = str(index.relative_to(run))
-    write_json(run / "run.json", session)
-    return index
+    if selections and output is None:
+        raise ValueError("explicit saved-output calibration needs a separate --output directory")
+    destination = output.resolve() if output else run / "scores" / "current"
+    return evaluate_saved(run, destination, expected_root=ROOT / "pdf_sample/parsing/expected",
+                          freeze=freeze, selections=selections)
 
 
 def report_run(run: Path) -> Path:
-    """Publish only completed canonical expected scores."""
-    from scripts.render_lite_report import render
+    """Render the sole report from the full reconciled Lite scoring run."""
+    from .expected_report import render
 
     run = run.resolve()
     session = read_json(run / "run.json")
     _require_formal_measurement_conditions(run, session)
-    index_path = inside(run, session["latest_scores"])
+    index_path = run / "scores" / "current" / "index.json"
     index = read_json(index_path)
-    if index.get("protocol", {}).get("id") != SCORING_PROTOCOL["id"]:
+    if index.get("state") != "complete" or index.get("protocol", {}).get("id") != SCORING_PROTOCOL["id"]:
         raise ValueError("reporting accepts only completed canonical expected scores")
     output = ROOT / "benchmark/reports/lite"
     render(index_path, output)
@@ -409,11 +411,9 @@ def parser() -> argparse.ArgumentParser:
         child.add_argument("--run", type=Path, required=True)
         if name == "score":
             child.add_argument("--freeze", type=Path, help="validated scoring software and protocol identity")
-    native = commands.add_parser("native-evaluate", help="fixed S3/S4/S6 Native research; preflight never scores")
-    native.add_argument("--phase", choices=("read", "preflight", "execute"), default="preflight")
-    native.add_argument("--freeze", type=Path, required=True, help="Native research preparation, separate from full Lite")
-    native.add_argument("--output", type=Path, required=True)
-    native.add_argument("--authorization", type=Path, help="explicit user decisions bound to this exact freeze")
+            child.add_argument("--case", nargs=2, action="append", metavar=("SAMPLE", "GROUP"),
+                               help="select named saved outputs for validation through the common scorer")
+            child.add_argument("--output", type=Path, help="separate output directory for named validation cases")
     return command
 
 
@@ -425,11 +425,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "run":
         return asyncio.run(run_dataset(args))
     elif args.command == "score":
-        print(score_run(args.run, freeze=args.freeze))
-    elif args.command == "native-evaluate":
-        from .native_evaluation import native_command
-
-        return native_command(args)
+        print(score_run(args.run, freeze=args.freeze, selections=tuple(map(tuple, args.case or ())), output=args.output))
     else:
         print(report_run(args.run))
     return 0

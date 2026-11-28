@@ -28,12 +28,16 @@ def unit_kind(unit: str) -> str:
     return "other"
 
 
+def source_credit_label(label: str) -> bool:
+    return bool(re.fullmatch(r'(?:数据|數據|资料|資料|信息)?[来來]源|(?:Data )?sources?', label.strip(), re.I))
+
+
 def measurement_kind(labels: Sequence[str]) -> str | None:
     text = " / ".join(unicodedata.normalize("NFKC", label).strip() for label in labels)
-    if re.search(r"年龄|年齡|\bAge\b|任职年限|任職年限", text, re.I):
+    if re.search(r"年龄|年齡|\bAge\b|年限|\byears of service\b", text, re.I):
         return "age"
-    if any(re.fullmatch(r".*(?:代码|代碼|编号|編號|编码|編碼)|序号|序號|姓名|名称|名稱|"
-                        r"Name|ID|Code|Index|No\.?|.*日期|Date", label.strip(), re.I) for label in labels):
+    if any(re.fullmatch(r".*(?:代码|代碼|编号|編號|编码|編碼|姓名|名称|名稱)|序号|序號|"
+                        r"Name|ID|Code|Index|No\.?|.*日期|Date", label.strip(), re.I) or source_credit_label(label) for label in labels):
         return "identifier"
     if re.search(r"金额|金額|余额|餘額|额度|額度|报酬|報酬|薪酬|\bAmount\b|\bBalance\b|\bSalary\b", text, re.I):
         return "money"

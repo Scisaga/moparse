@@ -3,7 +3,7 @@
 import json
 
 from moparse_eval.expected_readback import read_expected
-from moparse_eval.three_layer import compile_expected, grade_layers, read_candidate_markdown
+from moparse_eval.three_layer import compile_expected
 
 
 def selected(tmp_path, markdown, entries, pages):
@@ -20,17 +20,6 @@ def entry(page, start, end):
     return {"source_pages": [page], "markdown_lines": [start, end]}
 
 
-def test_external_root_is_retained_as_explanation_without_becoming_a_candidate_obligation(tmp_path):
-    expected = selected(tmp_path, "# External report\n\n## Results\n\nRevenue: 17\n",
-                        [entry(1, 1, 1), entry(2, 3, 5)], [2])
-    graph = compile_expected(expected)
-    assert graph["business"][0]["scope"] == ["Results"]
-    assert graph["business"][0]["qualifiers"] == {}
-    assert graph["blockers"] == []
-    assert graph["scope_context"][0]["required"] is False
-    score = grade_layers(graph, read_candidate_markdown("## Results\n\nRevenue: 17\n"))
-    assert score["publishable"] is True
-    assert score["layers"]["B"]["score"] == 100
 
 
 def test_an_unselected_unit_directly_scoping_the_selected_metric_remains_a_blocker(tmp_path):

@@ -6,6 +6,8 @@
 
 2026-11-12本组已通过Paddle格式族读取器进入既有NativeContentContract和公共source-free内容链。使用本组自己的三页保存native.json及配对observation生成实际final.md和Storage结果；页面、正文、HTML源格、polygon和状态分别核验，不借P04、P01/P05或原件补文。固定范围交付为partial，具体正文、阶段、差异矩阵及独立工程验收由[唯一报告](../../benchmark/reports/lite/report.md)维护，不是解析质量或全P03验收。
 
+Paddle 保存结果的 `parsing_res_list[].block_label` 为 `content` 时，该区域是原生声明的目录。评分读取器同时保留标签路径和 `block_content` 的原文跨度。目录中的题名、页号码和具名父组从这个区域及其实际标题读取，目录边界止于原生区域。P04 标明为 Paddle 的页面沿用这个格式定义。[PaddleX 原生类别表](https://github.com/PaddlePaddle/PaddleX/blob/release/3.7/docs/module_usage/tutorials/ocr_modules/layout_analysis.md)
+
 ## 1. 配置与执行边界
 
 全部页由 PaddleOCR-VL 模型 1.5 的完整管线处理，不接 GLM 分支；研究使用原生 Transformers 推理后端，Python 包与模型 revision 由各次配置及原生产物记录，正式运行前须完成新一轮预检冻结，工程验证边界见第 5 节。

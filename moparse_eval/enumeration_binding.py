@@ -63,6 +63,8 @@ def inherit_omitted_subject(result, binding):
     if not binding:
         return
     context, member = binding
+    if context.get('paragraph_groups'):
+        return
     inherited = member["member_context"]
     if (context['declaration'].get('role_contract') != 'printed_untimed_person_collection'
             and any(not fact.get('subject') and not fact.get('subject_source') for fact in result.get('facts', []))):
@@ -156,6 +158,8 @@ def bind_interpreted_members(data, plan):
         declaration = enumeration_declaration(context)
         declaration["id"] = f"L:{len(data['relations'])}"
         data["relations"].append(declaration)
+        if context.get('paragraph_groups'):
+            continue  # The declared endpoints are the printed group headings.
         for member in context["members"]:
             # A syntactic parent is resolved only by this actual declaration.
             data["blockers"] = [issue for issue in data["blockers"] if not (

@@ -222,6 +222,8 @@ def _role(preposition, attribute, complement):
         return 'restriction'
     if prep == 'within' and re.fullmatch(r'(?:the\s+)?(?:approved|permitted|specified)\s+(?:range|limit|limits)', complement.strip(), re.I):
         return 'restriction'
+    if prep in {'为', '為'} and attribute == '提供' and complement.strip():
+        return 'beneficiary'
     if prep == 'for' and attribute in {'provide', 'offer', 'deliver', 'serve', 'develop', 'build'} and re.search(r'\b(?:customers?|clients?|users?|beneficiaries?)$', complement.strip(), re.I):
         return 'beneficiary'
     if prep == 'to' and attribute in {'provide', 'deliver', 'pay', 'sell', 'offer'}:

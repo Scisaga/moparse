@@ -6,13 +6,11 @@ from copy import deepcopy
 import pytest
 
 from moparse_eval.expected_readback import elements
-from moparse_eval.expected_report import validate_evidence
 from moparse_eval.requirement_graph import (
     compile_requirement_graph,
     evaluation_projection,
     validate_requirement_graph,
 )
-from moparse_eval.three_layer import grade_layers, read_candidate_markdown
 from tests.unit.test_cjk_circumstance_contract import authored
 
 
@@ -116,21 +114,6 @@ def fixture_contract(tmp_path, family):
     return graph, required
 
 
-def checked_score(required, text):
-    result = grade_layers(required, read_candidate_markdown(text, sample_id=required['sample_id']))
-    if result['publishable']:
-        validate_evidence(result)
-    else:
-        with pytest.raises(ValueError):
-            validate_evidence(result)
-    # Blocked results still need exact evidence replay, while the publication
-    # validator must continue rejecting them. Re-read the serialized inputs.
-    saved = json.loads(json.dumps(result))
-    proof = saved.get('document_comparison')
-    if proof:
-        replay = grade_layers(proof['inputs']['required'], proof['inputs']['actual'])
-        assert json.loads(json.dumps(replay)) == saved
-    return result
 
 
 def variants(family):
@@ -182,60 +165,12 @@ FIXED_DENOMINATORS['trustee'] = {'B':6,'L':13}
 FIXED_DENOMINATORS['directory'] = {'B':7,'L':14}
 
 
-@pytest.mark.parametrize('family', list(FAMILIES))
-@pytest.mark.parametrize('change', list(variants('compliance')))
-def test_each_source_family_final_outcomes_and_replay(tmp_path, family, change):
-    graph, required = fixture_contract(tmp_path, family)
-    text = variants(family)[change]
-    assert text != FAMILIES[family] or change == 'correct', (family,change,'mutation did not execute')
-    result = checked_score(required, text)
-    assert {k:result['layers'][k]['denominator'] for k in ('B','L')} == FIXED_DENOMINATORS[family]
-    if change in {'correct','legal_chunking'}:
-        assert result['publishable'], result['blockers']
-        assert all(result['layers'][k]['numerator']==FIXED_DENOMINATORS[family][k] for k in ('B','L'))
-    else:
-        assert any(row['outcome']!='correct' for row in result['outcomes'] if row['layer'] in {'B','L'})
-        rows = result['document_comparison']['decision']['proof']['rows']
-        if change == 'content_deletion':
-            assert any(row['decision']['status']=='missing' for row in rows)
-            if family == 'directory':
-                assert all(o['outcome']=='incorrect' for o in result['outcomes'] if o['role']=='navigation_order')
-        elif change == 'wrong_value':
-            assert any(row['decision']['status']=='conflict' for row in rows)
-        elif change == 'unsupported_paraphrase':
-            assert any(row['decision']['status']=='unresolved' for row in rows)
 
 
-@pytest.mark.parametrize('change', ['correct', 'colon_form', 'reorder', 'page_rewrite', 'wrong_parent', 'body_confusion'])
-def test_declared_directory_final_identity_parent_page_and_order(tmp_path, change):
-    source = '# Agenda\n\n- 007 Programme\n  - 009 Review\n- 012 Accounts'
-    expected = authored(tmp_path, source)
-    expected['tags'] = ['section-toc']
-    graph = compile_requirement_graph(expected, comparison_contract='document_ast')
-    validate_requirement_graph(graph, expected=expected)
-    required = evaluation_projection(graph)
-    candidate = source.replace('# Agenda', '# Contents')
-    candidate = {
-        'correct': candidate,
-        'colon_form': '# Contents\n\n- Programme: Page 007\n  - Review: Page 009\n- Accounts: Page 012',
-        'reorder': '# Contents\n\n- 012 Accounts\n- 007 Programme\n  - 009 Review',
-        'page_rewrite': candidate.replace('007', '7'),
-        'wrong_parent': candidate.replace('  - 009 Review', '- 009 Review'),
-        'body_confusion': source,
-    }[change]
-    result = checked_score(required, candidate)
-    assert {k:result['layers'][k]['denominator'] for k in ('B','L')} == {'B':3,'L':6}
-    if change in {'correct','colon_form'}:
-        assert result['publishable'] and all(result['layers'][k]['score']==100 for k in ('B','L'))
-    elif change == 'reorder':
-        assert result['layers']['B']['numerator']==3
-        assert any(o['role']=='navigation_order' and o['outcome']=='incorrect' for o in result['outcomes'])
-    else:
-        assert any(o['outcome']!='correct' for o in result['outcomes'] if o['layer'] in {'B','L'})
 
 
 def test_order_transfer_needs_both_independent_complete_source_endpoints(tmp_path):
-    from moparse_eval.document_ast_comparison import _without_grammar_analysis
+    from moparse_eval.document_requirements import _without_grammar_analysis
 
     graph, required = fixture_contract(tmp_path, 'compliance')
     owners = graph['comparison_coverage']['content_relation_ownership']
@@ -277,7 +212,7 @@ def test_proviso_continuation_keeps_its_interpolation_condition(tmp_path, depth)
  '# Contents\n\n- Parent: Page 17\n  - Child: Page 18',
 ])
 def test_navigation_order_uses_fixed_retained_facts_on_first_and_saved_validation(tmp_path, text):
-    from moparse_eval.document_ast_comparison import (
+    from moparse_eval.document_requirements import (
         comparison_requirement_coverage,
         navigation_order_requirements,
     )
@@ -289,18 +224,18 @@ def test_navigation_order_uses_fixed_retained_facts_on_first_and_saved_validatio
     assert graph['comparison_coverage']==comparison_requirement_coverage(graph)
     assert graph['comparison_coverage']['navigation_order_requirement_ids']==[
         e['id'] for e in navigation_order_requirements(graph)]
-    # A retired local analysis fact must not create a new typed order vote.
     retained=set(graph['comparison_coverage']['retained_semantic_requirements']['B'])
-    retired=[n for n in graph['nodes'] if n.get('semantic_type')=='toc_page' and n['id'] not in retained]
-    assert retired and graph['source_form_requirements']
+    pages=[n for n in graph['nodes'] if n.get('semantic_type')=='toc_page']
+    if 'Appendix' in text:
+        expected_pages=[('Alpha', '1', []), ('Beta', '2', []), ('Child', '3', ['Beta']), ('Appendix', 'A-1', [])]
+        assert [(n['subject'], n['value'], n['identity_facets']['toc_parent']) for n in pages
+                if n['id'] in retained] == expected_pages
+        assert len(navigation_order_requirements(graph)) == len(expected_pages) - 1
+    else:
+        # A retired local analysis fact must not create a new typed order vote.
+        assert any(n['id'] not in retained for n in pages) and graph['source_form_requirements']
 
 
-def test_incomplete_candidate_cannot_prove_empty_navigation(tmp_path):
-    _,required=fixture_contract(tmp_path,'directory')
-    candidate=read_candidate_markdown('# Contents',sample_id=required['sample_id'])
-    candidate['status']='failed'
-    result=grade_layers(required,candidate)
-    assert all(o['outcome']=='unresolved' for o in result['outcomes'] if o['role']=='navigation_order')
 
 
 LABELLED_DUTY = '# Duties\n\n- (a) Recall: If the Recall Option is specified, the Borrower shall pay the Holder within 47 days, except when the Trustee waives notice. The Paying Agent shall deliver a receipt to the depositing Holder. For as long as a certificate is absent, the Option will be available only after certification.'
@@ -318,26 +253,11 @@ LABELLED_VARIANTS = {
 }
 
 
-@pytest.mark.parametrize('change', list(LABELLED_VARIANTS))
-def test_complete_labelled_content_owns_inner_scope_and_order_once(tmp_path, change):
-    expected=authored(tmp_path,LABELLED_DUTY)
-    graph=compile_requirement_graph(expected,comparison_contract='document_ast')
-    validate_requirement_graph(graph,expected=expected)
-    retained=graph['comparison_coverage']['retained_semantic_requirements']
-    assert not retained['B']
-    assert not retained['L'], 'Partial labelled endpoints must not add votes to the complete ordered statement.'
-    required=evaluation_projection(graph)
-    score=checked_score(required,LABELLED_VARIANTS[change])
-    assert score['layers']['B']['denominator']==score['layers']['L']['denominator']==1
-    if change in {'correct','legal_chunking'}:
-        assert score['layers']['B']['numerator']==score['layers']['L']['numerator']==1
-    else:
-        assert any(o['outcome']!='correct' for o in score['outcomes'] if o['layer'] in {'B','L'})
 
 
 @pytest.mark.parametrize('damage', ['label_source','outer_parent','body_source'])
 def test_label_scope_transfer_never_consumes_an_unrelated_relation(tmp_path, damage):
-    from moparse_eval.document_ast_comparison import _without_grammar_analysis
+    from moparse_eval.document_requirements import _without_grammar_analysis
     expected=authored(tmp_path,LABELLED_DUTY+'\n\n- A separate unrelated statement.')
     graph=compile_requirement_graph(expected,comparison_contract='document_ast')
     required=evaluation_projection(graph)

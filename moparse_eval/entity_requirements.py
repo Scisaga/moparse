@@ -14,12 +14,12 @@ from typing import Any
 _ENGLISH_ROLES = frozenset({
     "borrower", "lender", "issuer", "guarantor", "trustee", "beneficiary", "creditor", "debtor",
     "grantor", "owner", "operator", "employer", "employee", "director", "chairperson", "secretary",
-    "underwriter", "lead underwriter", "joint lead underwriter", "auditor", "registrar", "purchaser", "seller", "customer", "supplier", "applicant", "respondent",
+    "underwriter", "lead underwriter", "joint lead underwriter", "rating agency", "credit rating agency", "auditor", "registrar", "purchaser", "seller", "customer", "supplier", "applicant", "respondent",
 })
 _CHINESE_ROLES = frozenset({
     "借款人", "贷款人", "貸款人", "发行人", "發行人", "担保人", "擔保人", "受托人", "受託人",
     "受益人", "债权人", "債權人", "债务人", "債務人", "所有者", "运营方", "營運方", "雇主", "僱主",
-    "承销商", "承銷商", "主承销商", "主承銷商", "联席主承销商", "聯席主承銷商",
+    "承销商", "承銷商", "主承销商", "主承銷商", "联席主承销商", "聯席主承銷商", "评级机构", "評級機構", "信用评级机构", "信用評級機構",
     "雇员", "僱員", "董事", "主席", "审计师", "審計師", "购买方", "購買方", "卖方", "賣方", "供应商", "供應商",
 })
 _EN_ASSIGNMENT = re.compile(r"(?:(?i:the)\s+)?(?P<role>[A-Za-z][A-Za-z ]{0,70}?)\s+(?P<verb>is|are)\s+(?P<value>.*)", re.I | re.S)
@@ -36,6 +36,8 @@ _IMPORTANT_ENTITY_ROLES = frozenset({
     "机构", "機構", "本集团", "本集團",
 })
 _EXISTING_PRIMARY_LABELS = frozenset({"name", "entity", "company", "subject", "名称", "姓名", "主体", "公司名称"})
+_AGENCY_FIELD = re.compile(r'(?:(?:(?i:principal|joint|additional|alternate|co)|[A-Z]{2,8})\s+)?'
+                           r'(?i:paying|lodging|transfer|settlement|calculation|fiscal)\s+(?i:agent)')
 _ROLE_MENTION = re.compile(r"\b(?:" + "|".join(sorted(_ENGLISH_ROLES)) + r")\b|"
                            + "|".join(sorted(_CHINESE_ROLES, key=len, reverse=True)), re.I)
 _ASSIGNMENT_CUE = re.compile(r"\b(?:is|are|means|named|called|identified)\b|为|為|是|名稱|名称", re.I)
@@ -44,7 +46,7 @@ _QUOTES = {'"': '"', "'": "'", "“": "”", "‘": "’", "「": "」", "『": 
 
 def canonical_entity_role(role: str) -> str:
     """Only known English property roles have case-insensitive spellings."""
-    return role.casefold() if role.casefold() in _ENGLISH_ROLES else role
+    return role.casefold() if role.casefold() in _ENGLISH_ROLES or _AGENCY_FIELD.fullmatch(role) else role
 
 
 def _result() -> dict[str, Any]:
@@ -114,6 +116,14 @@ def read_entity_requirements(text: str, source: dict[str, Any], *, scope=(), par
         while end > start and text[end - 1].isspace():
             end -= 1
         fragment = text[start:end]
+        if (re.search(r'(?:是|能|会|會)否[^。！？]*[:：]\s*[√✓☑□☐]', fragment)
+                or re.fullmatch(r'(?:本|[該该])(?:集[團团]|公司|行|[機机][構构])(?:是|[為为])[^:：。！？]+之一[。.]?', fragment)
+                or re.fullmatch(r'(?:the|our) (?:company|group|bank) is one of [^:;.!?]+[.]?', fragment, re.I)):
+            # The finite copula in a question or a class membership does
+            # not introduce a named party. Preserve this clause for the
+            # question/paragraph reader and keep its own literal extent.
+            result['unmatched_spans'].append([start, end])
+            continue
         pair = _PAIR.fullmatch(fragment)
         match = pair or _EN_ASSIGNMENT.fullmatch(fragment) or _ZH_ASSIGNMENT.fullmatch(fragment)
         if match is None:
@@ -122,11 +132,24 @@ def read_entity_requirements(text: str, source: dict[str, Any], *, scope=(), par
             continue
         role = match["role"].strip()
         known = role.lower() in _ENGLISH_ROLES or role in _CHINESE_ROLES
+        # Preserve the complete functional title in an explicit agency field.
+        # A general agent mention or an assignment in running prose is insufficient.
+        if pair and _AGENCY_FIELD.fullmatch(role):
+            known = True
         value = match["value"].strip()
         # Existing fields retain their grammar. Unknown copulas are important
         # entity assertions only when the role itself supplies that evidence;
         # capital letters and CJK text do not establish a business role.
         important = role.casefold() in _IMPORTANT_ENTITY_ROLES or bool(_UNSUPPORTED_ROLE.search(role))
+        description = re.split(r'[,，]', value, maxsplit=1)
+        if (pair is None and not known and role in {'本公司', '本集團', '本集团', '本企業', '本企业'}
+                and len(description) == 2 and re.search(r'的|[領领]先|(?:全球|主要|[專专][業业])', description[0])
+                and re.fullmatch(r'[^。;；:：「」“”]{2,70}(?<!有限)(?:公司|提供商|供[應应]商|[機机][構构]|企[業业])', description[0])
+                and re.search(r'[從从]事|提供|[經经][營营]|生[產产]|[開开][發发]|[銷销]售', description[1])):
+            # A deictic subject describing its activities owns an ordinary
+            # sentence. A named-party field or a legal assignment stays here.
+            result["unmatched_spans"].append([start, end])
+            continue
         if pair is not None and role.casefold() in _EXISTING_PRIMARY_LABELS:
             result["unmatched_spans"].append([start, end])
             continue
@@ -155,6 +178,8 @@ def read_entity_requirements(text: str, source: dict[str, Any], *, scope=(), par
             if re.search(r"\b(?:Ltd|Inc|Corp|Co)\.$", text[value_start:value_end]):
                 _pending(result, clause_source, fragment, role, "entity_name_terminal_punctuation_ambiguous")
                 continue
+            value_end -= 1
+        elif pair and text[value_start:value_end].endswith(('公司。', '银行。', '銀行。', '事务所。', '事務所。')):
             value_end -= 1
         value = text[value_start:value_end]
         if not value:

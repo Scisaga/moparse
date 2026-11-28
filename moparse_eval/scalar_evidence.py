@@ -31,6 +31,25 @@ def _bounds(source: dict[str, Any], offset: int, length: int) -> tuple[int, int]
     return span[0], span[1]
 
 
+def validate_scored_scalars(facts, projection, *, canonicalize, syntax=None, relations=None, blockers=(), complete=None):
+    """Validate the intact source bank before its facts are distributed between AST and flat votes."""
+    if complete is not None:
+        if projection != complete.get('text_projection', {}):
+            raise ValueError('scalar comparison projection differs from its complete source')
+        originals = {item['id']: item for item in complete['business']}
+        for item in facts:
+            original = originals.get(item['id'])
+            # An isolated measurement may narrow its sentence-level logic.
+            # Its printed scalar, roles, all source spans and qualifiers stay exact.
+            if original is None or ({k: v for k, v in item.items() if k != 'logic'}
+                                    != {k: v for k, v in original.items() if k != 'logic'}):
+                raise ValueError('scored scalar differs from its complete source bank')
+        facts, syntax = complete['business'], complete.get('syntax', [])
+        relations, blockers = complete.get('relations', []), complete.get('blockers', [])
+    validate_scalar_sources(facts, projection, canonicalize=canonicalize, syntax=syntax,
+                            relations=relations, blockers=blockers)
+
+
 def validate_scalar_sources(facts: Iterable[dict[str, Any]], projection: dict[str, Any], *,
                             canonicalize: Callable[[str], str], syntax=None, relations=None, blockers=()) -> None:
     """Reject forged scalar sources even when all derived copies agree.
@@ -50,7 +69,17 @@ def validate_scalar_sources(facts: Iterable[dict[str, Any]], projection: dict[st
         if (not isinstance(source, dict) or not source.get("path") or not value_source.get("path")
                 or not isinstance(fact.get("value"), str)):
             raise ValueError("source-bound scalar lacks a valid original source")
-        token = json.dumps([source, value_source, fact["raw_value"], fact["value"]], ensure_ascii=False, sort_keys=True)
+        raw = fact['raw_value']
+        marks = fact.get('accounting_sign_sources')
+        enclosed = (raw[:1], raw[-1:]) in {('(', ')'), ('（', '）')}
+        if marks is not None or (enclosed and fact['value'] != raw and raw[1:-1].strip().endswith(('%', '‰'))):
+            span = source.get('cell_text_span', source.get('text_span'))
+            if (not enclosed or not span or not isinstance(marks, list) or len(marks) != 2
+                    or not all(isinstance(mark, dict) and _location(mark) == _location(source) for mark in marks)
+                    or [mark.get('cell_text_span', mark.get('text_span')) for mark in marks]
+                        != [[span[0], span[0] + 1], [span[1] - 1, span[1]]]):
+                raise ValueError('accounting sign must reference both printed delimiters of its own scalar')
+        token = json.dumps([source, value_source, raw, fact["value"]], ensure_ascii=False, sort_keys=True)
         if token in checked:
             continue
         checked.add(token)
@@ -102,10 +131,55 @@ def validate_scalar_sources(facts: Iterable[dict[str, Any]], projection: dict[st
                 break
         if not proven:
             raise ValueError("source-bound scalar differs from its original raw value or value subrange")
+    for fact in facts:
+        if 'series_record_source' not in fact and 'series_field_source' not in fact:
+            continue
+        record = fact.get('series_record_source', {})
+        field = fact.get('series_field_source', {})
+        parts = [field, fact.get('attribute_source', {}), fact.get('value_source', {}),
+                 fact.get('subject_source', {}), fact.get('source', {})]
+        if any(_location(part) != _location(record) for part in parts):
+            raise ValueError('relative field must belong to its own printed record')
+        for text, offset in (snapshots or {}).get(_location(record), []):
+            if record.get('text_span') != [offset, offset + len(text)]:
+                continue
+            spans = [_bounds(part, offset, len(text)) for part in parts]
+            if not all(spans):
+                continue
+            (a, b), label, value, subject, amount = spans
+            if not (subject[1] <= a <= label[0] < label[1] <= amount[0] <= value[0] < value[1] <= amount[1] <= b):
+                continue
+            from .series_requirements import _parts
+
+            if (a - offset, b - offset) in _parts(text):
+                break
+        else:
+            raise ValueError('relative field requires its complete original field and record spans')
     # A correct year string from a neighboring record is still the wrong
     # comparison source. Closed-row YoY must refer to that row's own annual
     # fields; a separate declaration must actually label 本年/上年.
+    from .series_requirements import _DATED_CHANGE
+
     for fact in facts:
+        attribute_source = fact.get('attribute_source') or {}
+        printed = None
+        could_be_dated = re.fullmatch(r'(?:同比)?(?:[變变][動动]|增[減减]|[變变]化)(?:率|幅度)?', fact.get('attribute', ''))
+        local_sources = (snapshots or {}).get(_location(attribute_source), []) if could_be_dated else ()
+        for text, offset in local_sources:
+            bounds = _bounds(attribute_source, offset, len(text))
+            if bounds:
+                printed = next((m for m in _DATED_CHANGE.finditer(text)
+                                if (offset + m.start('label'), offset + m.end('label')) == tuple(bounds)
+                                and (not m.start() or text[m.start() - 1] in ';；')), None)
+            if printed:
+                for key, group in (('from_period', 'from'), ('to_period', 'to')):
+                    endpoint = fact.get('qualifier_sources', {}).get(key, {})
+                    if (_location(endpoint) != _location(attribute_source) or fact.get('qualifiers', {}).get(key) != printed[group]
+                            or endpoint.get('text_span') != [offset + printed.start(group), offset + printed.end(group)]):
+                        raise ValueError('dated comparison must bind both years printed around its own operator')
+                break
+        if printed:
+            continue
         if (not re.fullmatch(r'(?:金[額额])?同比[變变][動动]|YoY(?:\s+change)?', fact.get('attribute', ''), re.I)
                 or fact.get('compact_column') or fact.get('header_evidence')
                 or _location(fact.get('attribute_source', {})) != _location(fact.get('source', {}))):
@@ -147,20 +221,38 @@ def _validate_labelled_records(facts, projection, *, syntax, relations, blockers
     Locators are source roles before any numeric value is checked. Independent
     semantic fixtures own the correctness of the financial column grammar.
     """
-    from .field_sequence_requirements import read_labelled_record
+    from .field_sequence_requirements import _DEFINITION_HEAD, definition_list_subject, read_labelled_record
     from .source_obligations import validate_relation_binding
 
+    from .field_sequence_requirements import adjacent_printed_choice
+
+    for index, question in enumerate(syntax or []):
+        for count in (2, 3):
+            band = syntax[index:index+count]
+            if len(band) != count or not (expected := adjacent_printed_choice(*band)):
+                continue
+            found = [f for f in facts if f.get('semantic_type') == 'printed_choice_answer'
+                     and f.get('value_source') == expected['value_source']]
+            if len(found) != 1 or any(found[0].get(k) != expected[k] for k in
+                                       ('attribute', 'attribute_source', 'value', 'role_basis', 'scope')):
+                raise ValueError('polar question or its checked option differs from the adjacent source fields')
     seen = set()
     for fragment in projection.get('source_fragments', []):
         decoded = read_labelled_record(fragment['text'], fragment['source'])
-        if not decoded['matched'] or decoded['blockers']:
+        numbered = _DEFINITION_HEAD.match(fragment['text'])
+        if not decoded['matched'] and not numbered:
             continue
         own_syntax = [s for s in syntax or [] if s['text'] == fragment['text']
                       and _location(s['source']) == _location(fragment['source'])]
+        item = own_syntax[0] if len(own_syntax) == 1 else None
+        prior = (syntax or [])[:syntax.index(item)] if item else []
+        subject = definition_list_subject([*prior, item]) if item and numbered else None
+        if subject:
+            decoded = read_labelled_record(fragment['text'], fragment['source'], definition_context=subject)
+        if not decoded['matched'] or decoded['blockers']:
+            continue
         groups = []
-        if len(own_syntax) == 1:
-            item = own_syntax[0]
-            prior = (syntax or [])[:syntax.index(item)]
+        if item:
             for depth, parent in enumerate(item.get('parents', [])):
                 declared = [p for p in item.get('parent_evidence', []) if p['text'] == parent]
                 choices = [s for s in prior if s['text'] == parent and s.get('kind') == 'parent_label'
@@ -171,6 +263,18 @@ def _validate_labelled_records(facts, projection, *, syntax, relations, blockers
                     choices = [s for s in choices if s.get('syntax_evidence', {}).get('list_span')
                                and s['syntax_evidence']['list_span'] == item.get('syntax_evidence', {}).get('list_span')
                                and s['syntax_evidence'].get('list_stream') == item.get('syntax_evidence', {}).get('list_stream')]
+                from .field_sequence_requirements import dated_record_group, holding_caption
+
+                if (subject and choices and subject == decoded.get('record_label') and parent.rstrip() in
+                        {subject['text'] + ':', subject['text'] + '：'}
+                        and _location(choices[-1]['source']) == _location(subject['source'])):
+                    continue
+                if choices and (caption := holding_caption(parent, choices[-1]['source'], [f['attribute'] for f in decoded['facts']])):
+                    groups.append({'role': 'row_group', **caption})
+                    continue
+                if choices and decoded.get('dated_matrix') and (heading := dated_record_group(parent, choices[-1]['source'])):
+                    groups.append({'role': 'row_group', **heading})
+                    continue
                 ancestor = read_labelled_record(choices[-1]['text'], choices[-1]['source']) if choices else None
                 if not ancestor or not ancestor['matched'] or ancestor['blockers']:
                     if any(b.get('reason', '').startswith('labelled_record_parent_')
@@ -189,6 +293,20 @@ def _validate_labelled_records(facts, projection, *, syntax, relations, blockers
             fact = own[0]
             if any(fact.get(k) != field[k] for k in ('subject', 'attribute', 'value', 'raw_value', 'semantic_type')):
                 raise ValueError('native labelled record payload differs from its own printed field')
+            if field['rule_id'] == 'printed_polar_question' and fact.get('role_basis') != field['role_basis']:
+                raise ValueError('checkbox answer differs from its original marks and alternatives')
+            if field['rule_id'] == 'explicit_row_and_marked_columns' and (
+                    field['role'] != fact.get('role') or field['row_evidence'] != fact.get('row_evidence')
+                    or field['identity_facets'].get('record_role') != fact.get('identity_facets', {}).get('record_role')
+                    or field['header_evidence'] != fact.get('header_evidence')):
+                raise ValueError('marked column lost the printed name, role or source of its row')
+            if field.get('rule_id') in {'explicit_entity_record_field', 'explicit_contact_record_field'} and (
+                    fact.get('role') != field['role'] or fact.get('header_evidence') != field['header_evidence']
+                    or any(fact.get('qualifiers', {}).get(k) != v for k, v in field['qualifiers'].items())
+                    or any(fact.get('qualifier_sources', {}).get(k) != v for k, v in field['qualifier_sources'].items())
+                    or field.get('semantic_type') == 'printed_nominal_value'
+                    and any(k in fact.get('qualifiers', {}) for k in ('unit', 'currency'))):
+                raise ValueError('entity record lost a printed field role, header path or qualifier')
             if field.get('semantic_type') in {'printed_position_list', 'printed_selection_state'}:
                 facets = {k: v for k, v in fact.get('identity_facets', {}).items() if k != 'enumeration'}
                 if 'enumeration' in fact.get('identity_facets', {}) and (not fact.get('enumeration_evidence') or relations is not None
@@ -220,8 +338,10 @@ def _validate_labelled_records(facts, projection, *, syntax, relations, blockers
                     if len(labels) != 1:
                         raise ValueError('native selection field lost its explicit person record scope')
             if syntax is not None and len(own_syntax) == 1:
-                if ([r for r in fact.get('row_evidence', []) if r.get('role') == 'row_group'] != groups
-                        or fact.get('identity_facets', {}).get('group', []) != [g['text'] for g in groups]):
+                local = [r for r in field.get('row_evidence', []) if r.get('role') == 'row_group']
+                owners = [*groups, *local]
+                if ([r for r in fact.get('row_evidence', []) if r.get('role') == 'row_group'] != owners
+                        or fact.get('identity_facets', {}).get('group', []) != [g['text'] for g in owners]):
                     raise ValueError('native labelled record borrows an adjacent parent identity or source')
             if relations is not None:
                 edges = [e for e in relations if e.get('type') == 'field_binding' and e.get('fact_id') == fact['id']

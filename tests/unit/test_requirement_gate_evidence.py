@@ -20,7 +20,12 @@ def test_bare_status_cannot_start_a_replay():
 
 def test_complete_controlled_artifacts_are_bound_without_candidate_or_pdf_reads(tmp_path):
     validation = controlled_gate(tmp_path)
-    index = validate_expected_structure_gate(validation, "controlled-source", scope={"fixture"})
+    projections = {}
+    index = validate_expected_structure_gate(validation, "controlled-source", scope={"fixture"},
+                                             accepted_projections=projections)
+    assert set(projections) == {"fixture"}
+    assert projections["fixture"]["sample_id"] == "fixture"
+    assert projections["fixture"]["requirement_ledger"] == projections["fixture"]["business"]
     assert [row["sample_id"] for row in index["records"]] == ["fixture"]
     receipt = replay_gate_receipt(validation, "controlled-source", scope={"fixture"})
     validate_replay_gate_receipt(receipt, "controlled-source", scope={"fixture"})
@@ -30,8 +35,11 @@ def test_complete_controlled_artifacts_are_bound_without_candidate_or_pdf_reads(
 @pytest.mark.parametrize("source", [None, {"sample_id": "another", "targets": []}, {"sample_id": "fixture"}])
 def test_invalid_external_source_map_cannot_silently_disable_canonical_binding(tmp_path, source):
     validation = controlled_gate(tmp_path)
+    projections = {}
     with pytest.raises(ValueError, match="actual authorized expected"):
-        validate_expected_structure_gate(validation, "controlled-source", expected_by_sample={"fixture": source})
+        validate_expected_structure_gate(validation, "controlled-source", expected_by_sample={"fixture": source},
+                                         accepted_projections=projections)
+    assert projections == {}
 
 
 @pytest.mark.parametrize("mutation", ["missing", "wrong_digest", "old_source", "different_scope", "pending", "missing_inventory"])

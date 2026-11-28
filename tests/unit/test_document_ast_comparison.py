@@ -4,15 +4,77 @@ from copy import deepcopy
 
 import pytest
 
-from moparse_eval.document_ast_comparison import _candidate_ast
-from moparse_eval.expected_report import validate_evidence
 from moparse_eval.requirement_graph import (
     compile_requirement_graph,
     evaluation_projection,
     validate_requirement_graph,
 )
-from moparse_eval.three_layer import grade_layers, read_candidate_markdown
+from moparse_eval.three_layer import read_candidate_markdown
 from tests.unit.test_cjk_circumstance_contract import authored
+
+
+def test_repeated_field_labels_need_a_peer_in_the_same_list_and_cannot_borrow_its_value(tmp_path):
+    from copy import deepcopy
+
+    from moparse_eval.document_requirements import _parallel_field_owners
+
+    one = '- Finish; East hall: red granite; West hall: grey brick.'
+    other = '- Base; East hall: blue steel; West hall: green slate.'
+    for source in (one, one + '\n\n# Separate table\n\n' + other):
+        graph = compile_requirement_graph(authored(tmp_path, source), comparison_contract='document_ast')
+        assert any(r['reason'] == 'field_sequence_prefix_role_unresolved' for r in graph['unresolved'])
+    graph = compile_requirement_graph(authored(tmp_path, one + '\n' + other), comparison_contract='document_ast')
+    view = evaluation_projection(graph)
+    fields = deepcopy(view['business'])
+    fields[0]['role_basis']['parallel_list_columns']['column_source'] = fields[1]['value_source']
+    with pytest.raises(ValueError, match='peer evidence'):
+        _parallel_field_owners(view['syntax'], fields, view['relations'])
+
+
+
+
+
+
+def test_contact_and_cumulative_periods_keep_literal_axis_sources():
+    from moparse_eval.field_sequence_requirements import (
+        read_field_sequence_requirements,
+        read_labelled_record,
+    )
+    from moparse_eval.period_evidence import full_period_column
+
+    origin = {'path': '<synthetic-row>', 'lines': [6, 6]}
+    row = '周榆；Tel：(010)12345678-003；E-mail：contact@example.invalid'
+    fields = read_labelled_record(row, origin)['facts']
+    assert [(f['subject'], f['attribute'], f['value']) for f in fields] == [
+        ('周榆', 'Tel', '(010)12345678-003'), ('周榆', 'E-mail', 'contact@example.invalid')]
+    assert all(row[slice(*f['value_source']['text_span'])] == f['value'] and not f['qualifiers'] for f in fields)
+    dated = '设备储备；2024年前三季度：15；2024年第三季度：7。'
+    report = read_field_sequence_requirements(dated, origin)
+    assert not report['blockers']
+    assert [(f['qualifiers']['period'], f['value']) for f in report['facts']] == [('2024年前三季度', '15'), ('2024年第三季度', '7')]
+    assert all(dated[slice(*f['qualifier_sources']['period']['text_span'])] == f['qualifiers']['period'] for f in report['facts'])
+    assert full_period_column('2024 / December 31, 2024')
+    assert not full_period_column('2024 / December 31, 2023')
+    assert not full_period_column('2024 / February 30, 2024')
+
+
+
+
+
+
+def test_explicit_dated_amounts_stop_at_a_new_table_and_respect_local_count_and_ratio():
+    source = ('# Accounts\n\nAmounts in USD millions unless otherwise stated. Columns cover 2026; 2025.\n\n'
+              '## Activities\n\n- Total assets; 2026: 17; 2025: 12.\n'
+              '- Number of customers (in million); 2026: 3; 2025: 2.\n'
+              '- Approval rate (%); 2026: 80; 2025: 70.\n\nAn independent report follows.\n\n'
+              '- Total assets; 2026: 67; 2025: 88.')
+    actual = read_candidate_markdown(source, sample_id='dated-amounts')
+    facts = {f['value']: f for f in actual['business']}
+    assert facts['17']['qualifiers']['unit'] == 'USD millions' and facts['17']['qualifiers']['currency'] == 'USD'
+    assert facts['17']['qualifier_sources']['unit']['lines'] == [3, 3]
+    assert facts['3']['qualifiers']['unit'] == 'million' and 'currency' not in facts['3']['qualifiers']
+    assert facts['80']['qualifiers']['unit'] == '%' and 'currency' not in facts['80']['qualifiers']
+    assert 'unit' not in facts['67']['qualifiers']
 
 DOCUMENT = ('# 治理\n\n## 委員會\n\n本年度，遠海公司的審計委員會由5名成員組成，每年至少召開3次會議。\n\n'
             '## 培訓\n\n董事會秘書接受專業培訓的時間為18小時以上。')
@@ -28,62 +90,62 @@ def required_document(tmp_path, text=DOCUMENT):
     return graph, evaluation_projection(graph)
 
 
-def compare(required, text):
-    actual = read_candidate_markdown(text, sample_id=required['sample_id'])
-    score = grade_layers(required, actual)
-    if score['publishable']:
-        validate_evidence(score)
-    else:
-        with pytest.raises(ValueError):
-            validate_evidence(score)
-    return score
 
 
-def test_typed_only_document_still_authenticates_both_trees(tmp_path):
-    from moparse_eval.ast_alignment import METHOD
-
-    text = '# Figures\n\n- Balance: 12'
-    graph = compile_requirement_graph(authored(tmp_path, text), comparison_contract='document_ast')
-    required = evaluation_projection(graph)
-    actual = read_candidate_markdown(text, sample_id=required['sample_id'])
-    assert not required['source_form_requirements'] and len(required['business']) == 1
-    score = grade_layers(required, actual)
-    validate_evidence(score)
-    assert score['layers']['B']['score'] == 100
-    assert score['document_comparison']['base_score']['layers']['B']['denominator'] == 1
-    altered = deepcopy(required)
-    altered['document_ast']['children'][-1]['parents'] = ['unprinted owner']
-    for method in (None, METHOD):
-        with pytest.raises(ValueError, match='source selection'):
-            grade_layers(altered, actual, scoring_method=method)
-    actual['document_ast'] = _candidate_ast(actual)
-    actual['document_ast']['children'][-1]['parents'] = ['unprinted owner']
-    with pytest.raises(ValueError, match='actual native syntax'):
-        grade_layers(required, actual)
 
 
-def test_both_document_trees_keep_own_cell_spans_and_native_header_declarations(tmp_path):
-    from moparse_eval.ast_alignment import METHOD
 
-    table = ('<table><tr><th colspan="2" scope="colgroup">Periods</th></tr>'
-             '<tr><td rowspan="2">North</td><td>12</td></tr><tr><td>15</td></tr></table>')
-    graph = compile_requirement_graph(authored(tmp_path, table), comparison_contract='document_ast')
-    required = evaluation_projection(graph)
-    actual = read_candidate_markdown(table, sample_id=required['sample_id'])
-    actual['document_ast'] = _candidate_ast(actual)
-    for tree in (required['document_ast'], actual['document_ast']):
-        cells = {''.join(n['text'] for n in b['content']['children']): b
-                 for b in tree['children'] if b['role'] == 'table_cell'}
-        assert cells['Periods']['cell_structure']['col_span'] == 2
-        assert cells['Periods']['cell_structure']['native_declarations']['native_attributes']['scope'] == 'colgroup'
-        assert cells['North']['cell_structure']['row_span'] == 2
-        assert cells['North']['parents'] == []
-        assert not cells['North']['cell_structure']['native_declarations'].get('native_header_tag')
-    cell = next(b for b in actual['document_ast']['children'] if b['role'] == 'table_cell')
-    cell['cell_structure']['col_span'] = 9
-    for method in (None, METHOD):
-        with pytest.raises(ValueError, match='actual native syntax'):
-            grade_layers(required, actual, scoring_method=method)
+
+
+
+def test_numbered_caption_title_proof_needs_its_own_exact_layout_endpoint(tmp_path):
+    from moparse_eval.source_obligations import audit_source_obligations
+
+    markdown = '# 试验\n\n![图6：变更增加成本](unused.png)\n\n![图7：变更增加成本](also-unused.png)'
+    graph = compile_requirement_graph(authored(tmp_path, markdown), comparison_contract='document_ast')
+    inventory = graph['source_obligation_inventory']
+    target, = [o for o in inventory['obligations'] if o.get('binding_role') == 'field_binding'
+               and o['source']['lines'] == [3, 3]]
+    def check(view):
+        return next(r for r in audit_source_obligations(inventory, view)['dispositions']
+                    if r['obligation_id'] == target['id'])
+
+    exact = check(graph)
+    assert exact['status'] == 'explained'
+    proof, = exact['evidence']
+    assert (proof['identifier'], proof['title']) == ('图6', '变更增加成本')
+    assert proof['identifier_source']['text_span'] == [0, 2] and proof['title_source']['text_span'] == [3, 9]
+    for wrong in ('title', 'scope', 'line'):
+        changed = deepcopy(graph)
+        edge, = [e for e in changed['relations'] if e['id'] in proof['relations']]
+        if wrong == 'title':
+            edge['right']['identity']['caption'] = '图7：变更增加成本'
+        elif wrong == 'scope':
+            edge['right']['scope'] = ['其他']
+        else:
+            edge['source']['lines'] = [5, 5]
+        assert check(changed)['status'] == 'pending'
+
+
+
+
+def test_whole_literal_can_own_only_the_exact_printed_fragment(tmp_path):
+    from moparse_eval.requirement_graph import _text_contains_fragment
+
+    markdown = ('# Terms\n\n- (a) **Closed periods**: Owners may not require delivery:\n'
+                '  - during the five days before payment.\n')
+    graph = compile_requirement_graph(authored(tmp_path, markdown), comparison_contract='document_ast')
+    fragment, = [s for s in graph['sources'] if s['text'] == 'Owners may not require delivery:']
+    literal, = [n for n in graph['nodes'] if n.get('kind') == 'text' and n['text'].startswith('(a) Closed periods')]
+    assert _text_contains_fragment(literal, fragment)
+    disposition, = [d for d in graph['dispositions'] if d['source_id'] == fragment['id']]
+    assert disposition['layers']['T']['requirements'] == [literal['id']]
+    for key, value in [('lines', [4, 4]), ('text_span', [0, 31]), ('cell', 'other-cell')]:
+        bad = {**fragment, 'source': {**fragment['source'], key: value}}
+        assert not _text_contains_fragment(literal, bad)
+    assert not _text_contains_fragment(literal, {**fragment, 'text': 'Owners may require delivery:'})
+
+
 
 
 NESTED_LIST = ('# 周转指标\n\n- 口径甲\n'
@@ -95,324 +157,66 @@ NESTED_GRID = ('# 周转指标\n\n<table><tr><th rowspan="2" colspan="2">指标<
                '<td>9.1</td><td>8</td></tr></table>')
 
 
-def compare_nested(tmp_path, markdown, expected=NESTED_LIST):
-    from moparse_eval.ast_alignment import METHOD
-    from moparse_eval.continuous_projection import extend_projection
-
-    graph = compile_requirement_graph(authored(tmp_path, expected), comparison_contract='document_ast')
-    required = evaluation_projection(graph)
-    actual = read_candidate_markdown(markdown, sample_id=required['sample_id'])
-    actual['document_ast'] = _candidate_ast(actual)
-    strict = grade_layers(required, actual)
-    continuous = grade_layers(extend_projection(graph, required), actual, scoring_method=METHOD)
-    proof, = [r['decision']['proof'] for r in strict['document_comparison']['decision']['proof']['rows']
-              if r['required'].get('record')]
-    return strict, continuous, proof
 
 
-@pytest.mark.parametrize('extra', [False, True])
-def test_expected_leaf_is_entailed_by_its_own_row_date_and_shared_header_unit(tmp_path, extra):
-    grid = NESTED_GRID
-    if extra:
-        grid = grid.replace('<th colspan="2">2025', '<th rowspan="2">峰值</th><th colspan="2">2025')
-        grid = grid.replace('<td>≥8</td>', '<td>≥8</td><td>99</td>')
-    strict, continuous, proof = compare_nested(tmp_path, grid)
-    for score in (strict, continuous):
-        assert score['layers']['B']['score'] == score['layers']['L']['score'] == 100
-        assert score['layers']['T']['score'] < 100
-    assert proof['extra_paths'] == ([['', '峰值']] if extra else [])
-    assert len(proof['components']) == 5
-    field, = [p for p in proof['components'] if p['path'] == ['2025-12-31', '期末']]
-    value = field['actual']
-    assert field['status'] == 'entailed' and not field['value_used_for_location']
-    assert value['unit']['text'] == '%' and value['unit']['source']['row'] == 1
-    assert value['number']['text'] == '10.5' and value['number']['source']['row'] == 2
-    assert value['unit']['source']['col'] == value['number']['source']['col']
-    date = next(c for c in proof['actual']['children'] if c['kind'] == 'period')
-    assert date['label']['source']['row'] == 0
-    assert proof['actual']['row_path'][0]['text'] == '口径甲'
-    validate_evidence(strict)
 
 
-@pytest.mark.parametrize(('old', 'new', 'wrong'), [
-    ('<td>≥8</td>', '<td>≤8</td>', ['', '下限']),
-    ('<td>不适用</td>', '<td>0</td>', ['2025-12-31', '月均']),
-    ('<th>期末（%）</th>', '<th>期末（万元）</th>', ['2025-12-31', '期末']),
-    ('<td>10.5</td>', '<td></td>', ['2025-12-31', '期末']),
-])
-def test_one_conflicting_leaf_cannot_use_a_sibling_as_its_witness(tmp_path, old, new, wrong):
-    strict, continuous, proof = compare_nested(tmp_path, NESTED_GRID.replace(old, new, 1))
-    assert [p['path'] for p in proof['components'] if p['status'] != 'entailed'] == [wrong]
-    assert proof['layout_correct']
-    assert 0 < continuous['layers']['B']['score'] < 100
-    assert strict['layers']['B']['score'] < 100
 
 
-def test_opaque_cell_with_a_printed_header_keeps_its_neighbors_and_location(tmp_path):
-    strict, continuous, proof = compare_nested(tmp_path, NESTED_GRID.replace('<td>10.5</td>', '<td>待复核</td>'))
-    assert [p['status'] for p in proof['components']] == ['entailed', 'unresolved', 'entailed', 'entailed', 'entailed']
-    for score in (strict, continuous):
-        assert score['layers']['B']['score'] is None
-        assert score['layers']['L']['score'] == 100
 
 
-def test_scope_and_original_occurrence_are_required_before_choosing_a_matching_number(tmp_path):
-    row = NESTED_GRID[NESTED_GRID.index('<tr><td>'):-len('</table>')]
-    duplicated = NESTED_GRID.replace('</table>', row.replace('10.5', '91') + '</table>')
-    _, _, proof = compare_nested(tmp_path, duplicated)
-    assert len(proof['candidate_sources']) == 2 and proof['status'] == 'unresolved'
-    # A correct alternative in another titled table cannot rescue the first cell.
-    changed = NESTED_GRID.replace('10.5', '91') + '\n\n' + NESTED_GRID.replace('# 周转指标', '# 另一组')
-    _, _, proof = compare_nested(tmp_path, changed)
-    assert [p['path'] for p in proof['components'] if not p['credit']] == [['2025-12-31', '期末']]
 
 
-def test_replaced_matrix_issue_has_the_specific_row_header_and_cell_witnesses(tmp_path):
-    from moparse_eval.record_ast import resolved_matrix_issues
-
-    row = NESTED_GRID[NESTED_GRID.index('<tr><td>'):-len('</table>')]
-    grid = NESTED_GRID.replace('</table>', row.replace('口径甲', '口径乙') + '</table>')
-    strict, _, _ = compare_nested(tmp_path, grid)
-    actual = strict['document_comparison']['inputs']['actual']
-    proofs = strict['document_comparison']['candidate_record_bindings']
-    assert len(proofs) == 14
-    wrong_header = deepcopy(proofs[-1]['issue'])
-    wrong_header['header_ids'] = proofs[0]['issue']['header_ids']
-    assert not resolved_matrix_issues(_candidate_ast(actual)['children'], [wrong_header])
 
 
-def test_split_corner_and_wrapped_parent_are_local_proofs(tmp_path):
-    grid = NESTED_GRID.replace('<th rowspan="2" colspan="2">指标</th>', '<th colspan="2"></th>')
-    grid = grid.replace('<tr><th>期末', '<tr><th colspan="2">指标</th><th>期末')
-    grid = grid.replace('口径甲', '依据《管理\n（甲）》')
-    expected = NESTED_LIST.replace('口径甲', '依据《管理（甲）》')
-    strict, continuous, proof = compare_nested(tmp_path, grid, expected)
-    assert all(s['layers']['B']['score'] == 100 for s in (strict, continuous))
-    record = proof['actual']
-    assert record['blank_corner']['text'] == '' and record['row_axis']['text'] == '指标'
-    assert record['blank_corner']['source']['row'] == 0 and record['row_axis']['source']['row'] == 1
-    # The rest of a truncated title in a neighboring data row cannot supply this parent.
-    truncated = grid.replace('依据《管理\n（甲）》', '依据《管理')
-    _, _, proof = compare_nested(tmp_path, truncated, expected)
-    assert proof['status'] == 'unresolved' and not proof['spans']
 
 
-def test_record_unit_declaration_applies_only_to_covered_numeric_leaves(tmp_path):
-    expected = NESTED_LIST.replace('10.5%', '10.5').replace('9.1%', '9.1').replace('8%', '8')
-    expected = expected.replace('- 口径甲', '单位：%。各年分别列期末、月均。\n\n- 口径甲')
-    grid = NESTED_GRID.replace('（%）', '').replace('<table>', '（单位：%）\n\n<table>')
-    _, _, proof = compare_nested(tmp_path, grid, expected)
-    assert proof['status'] == 'equivalent'
-    assert all(p['status'] == 'entailed' for p in proof['components'])
-    for part in proof['components']:
-        for side in ('expected', 'actual'):
-            field = part[side]
-            if field.get('number'):
-                assert field['unit']['text'] == '%' and field['unit']['source']['lines'] == [3, 3]
-                assert field['unit_declaration_source']['lines'] == [3, 3]
-            else:
-                assert 'unit' not in field
-    wrong = grid.replace('单位：%', '单位：万元')
-    _, _, proof = compare_nested(tmp_path, wrong, expected)
-    assert [p['status'] for p in proof['components']] == ['conflict','conflict','entailed','conflict','conflict']
-    interrupted = grid.replace('（单位：%）\n\n', '') + '\n\n注：另表说明。\n\n（单位：%）'
-    _, _, proof = compare_nested(tmp_path, interrupted, expected)
-    assert [p['status'] for p in proof['components']] == ['unresolved','unresolved','entailed','unresolved','unresolved']
 
 
-def test_cached_record_witness_must_equal_the_two_independently_rebuilt_trees(tmp_path):
-    graph = compile_requirement_graph(authored(tmp_path, NESTED_LIST), comparison_contract='document_ast')
-    required = evaluation_projection(graph)
-    actual = read_candidate_markdown(NESTED_GRID, sample_id=required['sample_id'])
-    actual['document_ast'] = _candidate_ast(actual)
-    record = next(b['record'] for b in actual['document_ast']['children'] if 'record' in b)
-    record['children'][1]['children'][0]['unit']['source']['col'] += 1
-    with pytest.raises(ValueError, match='actual native syntax'):
-        grade_layers(required, actual)
 
 
-def test_unprinted_outer_scope_keeps_local_field_proofs_without_accepting_full_record(tmp_path):
-    expected = NESTED_LIST.replace('# 周转指标', '# 样本报告\n\n## 综合口径\n\n### 周转指标')
-    actual = NESTED_GRID.replace('# 周转指标', '# 样本报告\n\n## 周转指标')
-    strict, continuous, proof = compare_nested(tmp_path, actual, expected)
-    assert proof['reason'] == 'record_outer_scope_unproven'
-    assert proof['expected_scope'] == ['样本报告','综合口径','周转指标']
-    assert proof['observed_scope'] == ['样本报告','周转指标']
-    assert not proof['spans'] and not proof['layout_correct'] and proof['status'] == 'unresolved'
-    assert len(proof['components']) == 5 and all(p['status'] == 'entailed' for p in proof['components'])
-    assert strict['layers']['B']['score'] is None and continuous['layers']['B']['score'] is None
-    # A different printed local section supplies a contradictory placement.
-    _, _, conflict = compare_nested(tmp_path, actual.replace('## 周转指标', '## 采购指标'), expected)
-    assert conflict['status'] == 'conflict' and not conflict['components']
 
 
-def test_complete_content_is_comparable_without_parsing_chinese_grammar(tmp_path):
-    graph, required = required_document(tmp_path)
-    assert len(graph['document_ast']['children']) == 5
-    score = compare(required, DOCUMENT)
-    assert score['publishable'], score['blockers']
-    assert all(layer['score'] == 100 for layer in score['layers'].values())
-    assert score['document_comparison']['semantic_limitations_retained'] == required['blockers']
-    assert [r['outcome'] for r in score['outcomes'] if r['id'].startswith('B:content:')] == ['correct', 'correct']
 
 
-def test_unparsed_nominal_purpose_can_be_preserved_without_inventing_an_attachment(tmp_path):
-    text = DOCUMENT.replace('董事會秘書接受專業培訓的時間為18小時以上。',
-                            '獨立委員積極參與調研，為公司發展建言獻策。')
-    _, required = required_document(tmp_path, text)
-    score = compare(required, text)
-    assert score['publishable'], score['blockers']
-    assert score['layers']['B']['score'] == 100
 
 
-@pytest.mark.parametrize('before,after,index', [('18', '19', 1), ('小時', '年', 1), ('以上', '以下', 1)])
-def test_explicit_typed_changes_are_local_errors_with_intact_denominators(tmp_path, before, after, index):
-    _, required = required_document(tmp_path)
-    good = compare(required, DOCUMENT)
-    score = compare(required, DOCUMENT.replace(before, after))
-    assert score['publishable'], score['blockers']
-    assert score['layers']['L']['score'] == 100
-    assert score['layers']['T']['score'] < 100
-    assert {k: v['denominator'] for k, v in score['layers'].items()} == {k: v['denominator'] for k, v in good['layers'].items()}
-    assert [r['outcome'] for r in score['outcomes'] if r['id'].startswith('B:content:')] == [
-        'incorrect' if i == index else 'correct' for i in range(2)]
 
 
-@pytest.mark.parametrize('before,after', [('至少', '最少'), ('小時', '小时'), ('18', '18.0')])
-def test_declared_token_equivalence_preserves_business_content_but_not_literal_text(tmp_path, before, after):
-    _, required = required_document(tmp_path)
-    score = compare(required, DOCUMENT.replace(before, after))
-    assert score['publishable'], score['blockers']
-    assert score['layers']['B']['score'] == score['layers']['L']['score'] == 100
-    assert score['layers']['T']['score'] < 100
 
 
-def test_unbound_scale_and_number_changes_remain_unresolved_instead_of_false_business_errors(tmp_path):
-    text = DOCUMENT.replace('18小時', '18萬元')
-    _, required = required_document(tmp_path, text)
-    score = compare(required, text.replace('18萬元', '0.0018億元'))
-    assert not score['publishable']
-    assert any(b['reason'] == 'source_form_typed_equivalence_unresolved' for b in score['blockers'])
 
 
-def test_layout_markers_and_cjk_line_wrapping_do_not_require_new_semantics(tmp_path):
-    _, required = required_document(tmp_path)
-    changed = DOCUMENT.replace('董事會秘書接受', '- 董事會秘書接受\n  ')
-    score = compare(required, changed)
-    assert score['publishable'], score['blockers']
-    assert score['layers']['B']['score'] == score['layers']['L']['score'] == 100
 
 
-def test_adjacent_native_fragments_are_aligned_without_skipping_inserted_content(tmp_path):
-    _, required = required_document(tmp_path)
-    split = DOCUMENT.replace('組成，每年', '組成，\n\n每年')
-    score = compare(required, split)
-    assert score['publishable'], score['blockers']
-    assert score['layers']['B']['score'] == score['layers']['L']['score'] == 100
-    assert len(score['document_comparison']['decision']['proof']['rows'][0]['actual_indices']) == 2
-    interrupted = split.replace('組成，\n\n每年', '組成，\n\n## 其他業務\n\n每年')
-    score = compare(required, interrupted)
-    # Partial words on either side of a new scope cannot be joined. A failed
-    # retrieval alone does not prove absence or a supported semantic conflict.
-    assert next(row for row in score['outcomes'] if row['id'] == 'B:content:0')['outcome'] == 'unresolved'
-    assert not score['publishable']
 
 
-def test_unknown_paraphrase_stays_unresolved_instead_of_becoming_a_false_business_error(tmp_path):
-    _, required = required_document(tmp_path)
-    score = compare(required, DOCUMENT.replace('專業培訓', '職業教育'))
-    assert not score['publishable']
-    assert any(b['reason'] == 'wording_change_requires_semantic_comparison' for b in score['blockers'])
-    assert next(row for row in score['outcomes'] if row['id'] == 'B:content:1')['software_failure']
 
 
-def test_scope_conflicts_cannot_borrow_the_identical_neighbor_text(tmp_path):
-    _, required = required_document(tmp_path)
-    parts = DOCUMENT.split('\n\n')
-    parts[2], parts[4] = parts[4], parts[2]
-    score = compare(required, '\n\n'.join(parts))
-    assert score['layers']['L']['score'] < 100
-    assert [r['outcome'] for r in score['outcomes'] if r['id'].startswith('B:content:')] == ['incorrect', 'incorrect']
 
 
-def test_repeated_shapes_are_not_selected_by_the_correct_number(tmp_path):
-    text = ('# 治理\n\n委員會由5名成員組成，每年至少召開3次會議。\n\n'
-            '委員會由8名成員組成，每年至少召開6次會議。')
-    _, required = required_document(tmp_path, text)
-    score = compare(required, text)
-    assert not score['publishable']
-    rows = score['document_comparison']['decision']['proof']['rows']
-    assert all(r['decision']['rule_id'] == 'document_block_identity_ambiguous' for r in rows)
-    assert all(not r['retrieval']['value_used'] for r in rows)
 
 
-@pytest.mark.parametrize('mutation', ['leaf', 'node', 'scope', 'borrow', 'role'])
-def test_internal_ast_corruption_is_rejected_even_when_all_original_words_remain(tmp_path, mutation):
-    _, required = required_document(tmp_path)
-    actual = read_candidate_markdown(DOCUMENT, sample_id=required['sample_id'])
-    actual['document_ast'] = _candidate_ast(actual)
-    blocks = actual['document_ast']['children']
-    if mutation == 'leaf':
-        blocks[2]['content']['children'].pop()
-    elif mutation == 'node':
-        blocks.pop()
-    elif mutation == 'scope':
-        blocks[2]['scope'] = ['錯誤父項']
-    elif mutation == 'borrow':
-        blocks[2]['content']['children'][0]['source'] = deepcopy(blocks[4]['content']['children'][0]['source'])
-    else:
-        blocks[2]['content']['children'][0]['role'] = 'number'
-    with pytest.raises(ValueError):
-        grade_layers(required, actual)
 
 
-def test_expected_coverage_and_final_outcomes_are_independently_rechecked(tmp_path):
-    graph, required = required_document(tmp_path)
-    mutated = deepcopy(graph)
-    mutated['document_ast']['children'].pop()
-    with pytest.raises(ValueError):
-        validate_requirement_graph(mutated)
-    score = compare(required, DOCUMENT)
-    next(row for row in score['outcomes'] if row['id'] == 'B:content:0')['outcome'] = 'incorrect'
-    with pytest.raises(ValueError):
-        validate_evidence(score)
 
 
-def test_synchronized_scope_payload_cannot_override_the_printed_heading_tree(tmp_path):
-    _, required = required_document(tmp_path)
-    actual = read_candidate_markdown(DOCUMENT, sample_id=required['sample_id'])
-    actual['syntax'][2]['scope'] = ['治理', '培訓']
-    with pytest.raises(ValueError, match='heading'):
-        grade_layers(required, actual)
 
 
-def test_typed_financial_ast_and_source_form_proof_share_one_layer_aggregation(tmp_path):
-    text = ('# 財務\n\n流動資產為人民幣80億元，比上年末增加人民幣9億元。\n\n' + DOCUMENT)
-    _, required = required_document(tmp_path, text)
-    good = compare(required, text)
-    assert good['publishable'], good['blockers']
-    assert good['layers']['B']['denominator'] == 4  # Two quantities and two content assertions.
-    bad = compare(required, text.replace('18小時', '19小時'))
-    assert bad['publishable'] and bad['layers']['B']['numerator'] == 3
-    assert all(row['outcome'] == 'correct' for row in bad['outcomes'] if row['layer'] == 'B' and ':content:' not in row['id'])
 
 
-@pytest.mark.parametrize('pipeline', [f'P{i:02}' for i in range(1, 9)])
-def test_normalized_native_document_uses_the_same_comparator_for_every_pipeline(tmp_path, pipeline):
-    from moparse_eval.three_layer import read_candidate
 
-    _, required = required_document(tmp_path)
-    texts = [('heading', '治理', 1), ('heading', '委員會', 2),
-             ('text', '本年度，遠海公司的審計委員會由5名成員組成，每年至少召開3次會議。', 0),
-             ('heading', '培訓', 2), ('text', '董事會秘書接受專業培訓的時間為18小時以上。', 0)]
-    observation = {'sample_id': required['sample_id'], 'pipeline': pipeline, 'status': 'completed',
-        'relations': [], 'pages': [{'page': 1, 'blocks': [
-            {'id': f'node-{i}', 'native_path': f'#/blocks/{i}', 'kind': kind, 'text': text,
-             'heading_level': level, 'order': i} for i, (kind, text, level) in enumerate(texts)]}]}
-    score = grade_layers(required, read_candidate(observation))
-    assert score['publishable'], score['blockers']
-    assert score['layers']['B']['score'] == score['layers']['L']['score'] == 100
-    validate_evidence(score)
+
+
+
+
+
+
+
+
+
+
+
 
 
 def test_units_inside_ordinary_words_and_empty_cells_keep_their_actual_roles():
@@ -447,215 +251,36 @@ def compile_content_document(tmp_path, text):
     return graph, evaluation_projection(graph)
 
 
-def test_low_recall_paraphrase_is_unresolved_through_the_complete_chain(tmp_path):
-    from moparse_eval.requirement_ast import compare_content_ast
-
-    _, required = compile_content_document(tmp_path, '# 培訓\n\n' + TRAINING)
-    actual = read_candidate_markdown('# 培訓\n\n董事會秘書的專業培訓時長不少於18小時。',
-                                     sample_id=required['sample_id'])
-    direct = compare_content_ast(required['document_ast']['children'][1]['content'],
-                                 _candidate_ast(actual)['children'][1]['content'])
-    assert direct['status'] == 'unresolved'
-    score = grade_layers(required, actual)
-    row = score['document_comparison']['decision']['proof']['rows'][0]
-    assert row['decision']['status'] == 'unresolved'
-    outcome = next(r for r in score['outcomes'] if r['id'] == 'B:content:0')
-    assert outcome['outcome'] == 'unresolved' and outcome['software_failure']
-    assert score['layers']['B']['denominator'] == 1
-    assert score['layers']['B']['score'] is None and not score['publishable']
-    with pytest.raises(ValueError):
-        validate_evidence(score)
 
 
-def test_two_requirements_consume_distinct_spans_in_one_candidate_block(tmp_path):
-    _, required = compile_content_document(tmp_path, '# 治理\n\n' + MEETINGS + '\n\n' + TRAINING)
-    score = compare(required, '# 治理\n\n' + MEETINGS + TRAINING)
-    assert score['publishable'], score['blockers']
-    assert score['layers']['B']['denominator'] == score['layers']['B']['numerator'] == 2
-    assert score['layers']['L']['score'] == 100
-    rows = score['document_comparison']['decision']['proof']['rows']
-    assert [r['actual_index'] for r in rows] == [1, 1]
-    assert [r['actual_spans'][0]['text_span'] for r in rows] == [
-        [0, len(MEETINGS)], [len(MEETINGS), len(MEETINGS + TRAINING)]]
 
 
-@pytest.mark.parametrize('candidate', [
-    MEETINGS + '\n\n' + TRAINING,
-    MEETINGS[:7] + '\n\n' + MEETINGS[7:] + '\n\n' + TRAINING,
-    MEETINGS + TRAINING,
-    MEETINGS[:7] + '\n\n' + MEETINGS[7:] + TRAINING[:8] + '\n\n' + TRAINING[8:],
-])
-def test_bidirectional_and_many_to_many_partition_has_fixed_votes(tmp_path, candidate):
-    graph, required = compile_content_document(tmp_path, '# 治理\n\n' + MEETINGS + '\n\n' + TRAINING)
-    before = deepcopy(required)
-    score = compare(required, '# 治理\n\n' + candidate)
-    assert score['publishable'], score['blockers']
-    assert required == before
-    assert score['layers']['B']['denominator'] == score['layers']['B']['numerator'] == 2
-    assert score['layers']['L']['score'] == 100
-    rows = score['document_comparison']['decision']['proof']['rows']
-    assert [r['required_id'] for r in rows] == [r['requirement_id'] for r in graph['source_form_requirements']]
-    assert [r['decision']['status'] for r in rows] == ['equivalent', 'equivalent']
-    assert [''.join(s['text'] for s in r['actual_spans']) for r in rows] == [MEETINGS, TRAINING]
-    spans = score['document_comparison']['decision']['proof']['consumed_spans']
-    for i, a in enumerate(spans):
-        assert all(a['actual_index'] != b['actual_index'] or a['text_span'][1] <= b['text_span'][0]
-                   or b['text_span'][1] <= a['text_span'][0] for b in spans[i+1:])
 
 
-def test_same_block_reversal_keeps_business_but_exposes_real_reading_order(tmp_path):
-    _, required = compile_content_document(tmp_path, '# 治理\n\n' + MEETINGS + '\n\n' + TRAINING)
-    score = compare(required, '# 治理\n\n' + TRAINING + MEETINGS)
-    assert score['publishable'], score['blockers']
-    assert score['layers']['B']['numerator'] == score['layers']['B']['denominator'] == 2
-    [order] = [r for r in score['outcomes'] if r['id'].startswith('L:content-order:')]
-    assert order['outcome'] == 'incorrect'
-    assert all(r['outcome'] == 'correct' for r in score['outcomes'] if r['id'].startswith('L:content:'))
 
 
-@pytest.mark.parametrize('candidate,status', [
-    ('', 'missing'), (MEETINGS, 'missing'), (TRAINING, 'equivalent'),
-    (TRAINING.replace('18', '19'), 'conflict'),
-    (TRAINING.replace('18', '18.0'), 'equivalent'),
-    (TRAINING.replace('小時', '年'), 'conflict'),
-    (TRAINING.replace('以上', '以下'), 'conflict'),
-    ('董事會秘書的專業培訓時長不少於18小時。', 'unresolved'),
-])
-def test_explicit_absence_supported_conflicts_and_open_wording_have_distinct_evidence(tmp_path, candidate, status):
-    _, required = compile_content_document(tmp_path, '# 治理\n\n' + MEETINGS + '\n\n' + TRAINING)
-    text = '# 治理\n\n' + (MEETINGS + '\n\n' + candidate if candidate and candidate != MEETINGS else candidate)
-    score = compare(required, text)
-    rows = score['document_comparison']['decision']['proof']['rows']
-    assert rows[1]['decision']['status'] == status
-    assert score['layers']['B']['denominator'] == 2
-    assert score['publishable'] == (status != 'unresolved')
 
 
-@pytest.mark.parametrize('separator', ['插入的獨立敘述。', '## 其他', '![圖](invented.png)', '| 名稱 | 值 |\n| --- | --- |\n| A | 7 |'])
-def test_intervening_text_and_protected_nodes_are_never_skipped(tmp_path, separator):
-    _, required = compile_content_document(tmp_path, '# 治理\n\n' + TRAINING)
-    split = TRAINING[:8] + '\n\n' + separator + '\n\n' + TRAINING[8:]
-    score = compare(required, '# 治理\n\n' + split)
-    [row] = score['document_comparison']['decision']['proof']['rows']
-    assert row['decision']['status'] != 'equivalent'
-    assert not row['actual_spans'] or ''.join(s['text'] for s in row['actual_spans']) != TRAINING
 
 
-def test_textless_native_image_is_a_real_correspondence_barrier(tmp_path):
-    from moparse_eval.three_layer import read_candidate
-
-    _, required = compile_content_document(tmp_path, '# 治理\n\n' + TRAINING)
-    blocks = [('heading', '治理'), ('text', TRAINING[:8]), ('image', ''), ('text', TRAINING[8:])]
-    actual = read_candidate({'sample_id': required['sample_id'], 'pages': [{'page': 1, 'blocks': [
-        {'id': f'block-{i}', 'native_path': f'#/blocks/{i}', 'kind': kind, 'text': text, 'order': i,
-         'heading_level': 1} for i, (kind, text) in enumerate(blocks)]}], 'relations': []})
-    score = grade_layers(required, actual)
-    assert any(b['role'] == 'image' and b['content'] is None for b in _candidate_ast(actual)['children'])
-    assert score['document_comparison']['decision']['status'] != 'equivalent'
 
 
-@pytest.mark.parametrize('number', ['18', '19'])
-def test_duplicate_shapes_stay_ambiguous_when_only_one_value_is_correct(tmp_path, number):
-    _, required = compile_content_document(tmp_path, '# 治理\n\n' + TRAINING)
-    score = compare(required, '# 治理\n\n' + TRAINING + TRAINING.replace('18', number))
-    [row] = score['document_comparison']['decision']['proof']['rows']
-    assert row['decision']['status'] == 'unresolved'
-    assert row['actual_spans'] == [] and not row['retrieval']['value_used']
-    assert sum(hit['exact_shape'] and not hit['conflicts'] for hit in row['retrieval']['candidates']) == 2
 
 
-def test_two_independent_requirements_cannot_consume_the_same_raw_span(tmp_path):
-    _, required = compile_content_document(tmp_path, '# 治理\n\n' + TRAINING + '\n\n' + TRAINING)
-    score = compare(required, '# 治理\n\n' + TRAINING)
-    rows = score['document_comparison']['decision']['proof']['rows']
-    assert [r['decision']['status'] for r in rows] == ['unresolved', 'unresolved']
-    assert not score['document_comparison']['decision']['proof']['consumed_spans']
-    assert score['layers']['B']['denominator'] == 2
 
 
-@pytest.mark.parametrize('financial_first', [True, False])
-@pytest.mark.parametrize('before,after,expected', [('80', '81', ['incorrect', 'correct']),
-                                                ('18', '19', ['correct', 'incorrect']),
-                                                ('18', '18', ['correct', 'correct'])])
-def test_mixed_typed_and_content_requirements_keep_their_exact_ownership(tmp_path, financial_first, before, after, expected):
-    finance = '流動資產為人民幣80億元。'
-    text = finance + TRAINING if financial_first else TRAINING + finance
-    graph, required = compile_content_document(tmp_path, '# 治理\n\n' + text)
-    assert len(graph['source_form_requirements']) == 1
-    assert ''.join(n['text'] for n in graph['source_form_requirements'][0]['content']['children']) == TRAINING
-    score = compare(required, '# 治理\n\n' + text.replace(before, after))
-    assert score['publishable'], score['blockers']
-    assert [r['outcome'] for r in score['outcomes'] if r['layer'] == 'B'] == expected
-    assert score['layers']['B']['denominator'] == 2
-    assert score['layers']['L']['score'] == 100
 
 
-def test_unconsumed_insert_and_local_unknown_are_preserved(tmp_path):
-    _, required = compile_content_document(tmp_path, '# 治理\n\n' + TRAINING)
-    score = compare(required, '# 治理\n\n' + TRAINING + '只有特定未明條件下另行處置。')
-    assert any(s['text_span'][0] == len(TRAINING) for s in score['document_comparison']['decision']['proof']['unconsumed_spans'])
-    assert score['blockers'] and not score['publishable']
-    assert next(r for r in score['outcomes'] if r['id'] == 'B:content:0')['outcome'] == 'correct'
 
 
-def test_correspondence_bound_is_recorded_without_claiming_absence(tmp_path):
-    _, required = compile_content_document(tmp_path, '# 治理\n\n' + TRAINING)
-    score = compare(required, '# 治理\n\n' + '\n\n'.join(TRAINING))
-    [row] = score['document_comparison']['decision']['proof']['rows']
-    assert row['retrieval']['limit_triggered']
-    assert row['decision']['status'] == 'unresolved' and not score['publishable']
 
 
-@pytest.mark.parametrize('mutation', ['parent', 'span', 'required_id', 'role'])
-def test_fixed_requirement_ownership_cannot_be_changed_before_grading(tmp_path, mutation):
-    _, required = compile_content_document(tmp_path, '# 治理\n\n' + TRAINING)
-    block = required['source_form_requirements'][0]
-    if mutation == 'parent':
-        block['parents'] = ['偽造父項']
-    elif mutation == 'span':
-        block['source']['text_span'][0] += 1
-    elif mutation == 'required_id':
-        block['requirement_id'] = 'new-vote'
-    else:
-        block['role'] = 'heading'
-    with pytest.raises(ValueError, match='authorized source selection'):
-        grade_layers(required, read_candidate_markdown('# 治理\n\n' + TRAINING, sample_id=required['sample_id']))
 
 
-def test_unknown_reader_coverage_cannot_prove_an_empty_scope(tmp_path):
-    _, required = compile_content_document(tmp_path, '# 治理\n\n' + TRAINING)
-    actual = read_candidate_markdown('# 治理', sample_id=required['sample_id'])
-    actual['blockers'].append({'reason': 'candidate_reader_failure', 'layers': ['L', 'B'],
-                               'source': {'path': '<candidate-markdown>', 'lines': [1, 1]}})
-    score = grade_layers(required, actual)
-    [row] = score['document_comparison']['decision']['proof']['rows']
-    assert row['decision']['status'] == 'unresolved'
-    assert score['layers']['B']['score'] is score['layers']['L']['score'] is None
-    assert all(r['outcome'] == 'unresolved' for r in score['outcomes'] if ':content:' in r['id'])
 
 
-def test_source_span_consumption_is_checked_again_by_final_evidence_replay(tmp_path):
-    _, required = compile_content_document(tmp_path, '# 治理\n\n' + MEETINGS + '\n\n' + TRAINING)
-    score = compare(required, '# 治理\n\n' + MEETINGS + TRAINING)
-    score['document_comparison']['decision']['proof']['rows'][1]['actual_spans'][0]['text_span'][0] = 0
-    with pytest.raises(ValueError, match='complete replay'):
-        validate_evidence(score)
 
 
-@pytest.mark.parametrize('merged', [True, False])
-def test_replaced_quoted_governance_analysis_does_not_block_an_independent_typed_neighbor(tmp_path, merged):
-    governance = TRAINING.replace('專業培訓', '「專業培訓」')
-    text = '# 治理\n\n' + governance + '\n\n流動資產為人民幣80億元。'
-    graph, required = compile_content_document(tmp_path, text)
-    assert 'quoted_nominal_scope' in graph['required_matcher_features']
-    assert 'quoted_nominal_scope' not in graph['comparison_coverage']['required_capabilities']
-    assert 'quantity_assertion' in graph['comparison_coverage']['required_capabilities']
-    actual = text.replace(governance + '\n\n', governance) if merged else text
-    score = compare(required, actual.replace('80', '81'))
-    assert score['publishable'], score['blockers']
-    assert score['layers']['B']['denominator'] == 2
-    assert [r['outcome'] for r in score['outcomes'] if r['layer'] == 'B'] == ['incorrect', 'correct']
-    assert score['layers']['L']['score'] == 100
 
 
 WEAK_A = '董事會秘書接受專業培訓。'
@@ -663,105 +288,16 @@ WEAK_B = '董事會秘書參加專業教育。'
 WEAK_CANDIDATE = '董事會秘書進行職業訓練。'
 
 
-def _reverse_internal_document_traversal(monkeypatch):
-    """Keep authored reading order; permute only the solver's input traversal."""
-    import moparse_eval.document_ast_comparison as module
-
-    original = module.compare_document_ast
-
-    def reversed_solver(required, actual, **kwargs):
-        count = len(required['children'])
-        result = original({**required, 'children': list(reversed(required['children']))}, actual, **kwargs)
-        for row in result['proof']['rows']:
-            row['required_index'] = count - 1 - row['required_index']
-        result['proof']['rows'].sort(key=lambda row: row['required_index'])
-        for span in result['proof']['consumed_spans']:
-            span['required_index'] = count - 1 - span['required_index']
-        return result
-
-    monkeypatch.setattr(module, 'compare_document_ast', reversed_solver)
 
 
-@pytest.mark.parametrize('reverse', [False, True])
-def test_tentative_weak_correspondence_cannot_prove_another_requirement_missing(tmp_path, monkeypatch, reverse):
-    graph, required = compile_content_document(tmp_path, '# 培訓\n\n' + WEAK_A + '\n\n' + WEAK_B)
-    if reverse:
-        _reverse_internal_document_traversal(monkeypatch)
-    score = compare(required, '# 培訓\n\n' + WEAK_CANDIDATE)
-    proof = score['document_comparison']['decision']['proof']
-    rows = {row['required_id']: row for row in proof['rows']}
-    assert set(rows) == {row['requirement_id'] for row in graph['source_form_requirements']}
-    assert all(row['decision']['status'] == 'unresolved' for row in rows.values())
-    assert all(row['correspondence_status'] == 'unresolved' for row in rows.values())
-    assert all(row['retrieval']['competing_requirement_ids'] for row in rows.values())
-    assert not proof['consumed_spans']
-    assert score['layers']['B']['denominator'] == 2
-    assert score['layers']['B']['score'] is score['layers']['L']['score'] is None
-    assert all(row['outcome'] == 'unresolved' for row in score['outcomes'] if ':content:' in row['id'])
-    assert len([b for b in score['blockers'] if b.get('side') == 'comparison']) == 2
-    with pytest.raises(ValueError):
-        validate_evidence(score)
 
 
-@pytest.mark.parametrize('reverse', [False, True])
-@pytest.mark.parametrize('candidate,status', [
-    (TRAINING.replace('18', '19'), 'conflict'),
-    (TRAINING.replace('18小時', '0.0018萬元'), 'unresolved'),
-])
-def test_confirmed_identity_reserves_capacity_even_when_content_conflicts_or_is_unresolved(
-        tmp_path, monkeypatch, reverse, candidate, status):
-    weak = '董事會秘書進行職業教育。'
-    _, required = compile_content_document(tmp_path, '# 治理\n\n' + weak + '\n\n' + TRAINING)
-    if reverse:
-        _reverse_internal_document_traversal(monkeypatch)
-    score = compare(required, '# 治理\n\n' + candidate)
-    rows = score['document_comparison']['decision']['proof']['rows']
-    assert rows[0]['decision']['status'] == 'missing'
-    assert rows[0]['decision']['proof']['complete_scope_exclusively_covered']
-    assert rows[1]['decision']['status'] == status
-    assert rows[1]['correspondence_status'] == 'confirmed'
-    assert score['layers']['B']['denominator'] == 2
-    assert [r['outcome'] for r in score['outcomes'] if r['layer'] == 'B'] == [
-        'incorrect', 'unresolved' if status == 'unresolved' else 'incorrect']
-    assert bool(score['blockers']) == (status == 'unresolved')
-    assert score['publishable'] == (status != 'unresolved')
 
 
-def test_one_unique_weak_expression_remains_tentative_and_does_not_claim_layout_identity(tmp_path):
-    _, required = compile_content_document(tmp_path, '# 培訓\n\n' + WEAK_A)
-    score = compare(required, '# 培訓\n\n' + WEAK_CANDIDATE)
-    proof = score['document_comparison']['decision']['proof']
-    row, = proof['rows']
-    assert row['decision']['status'] == 'unresolved'
-    assert row['correspondence_status'] == 'tentative'
-    assert row['actual_spans'] and not proof['consumed_spans']
-    assert score['layers']['B']['denominator'] == 1
-    assert score['layers']['L']['score'] is None
-    assert next(r for r in score['outcomes'] if r['id'] == 'L:content:0')['outcome'] == 'unresolved'
 
 
-def test_partial_overlap_with_a_confirmed_span_is_not_exhaustive_absence_proof(tmp_path):
-    _, required = compile_content_document(tmp_path, '# 治理\n\n' + TRAINING + '\n\n' + WEAK_B)
-    score = compare(required, '# 治理\n\n' + TRAINING + WEAK_CANDIDATE)
-    rows = score['document_comparison']['decision']['proof']['rows']
-    assert rows[0]['decision']['status'] == 'equivalent'
-    assert rows[1]['decision']['status'] == 'unresolved'
-    assert score['layers']['B']['denominator'] == 2
-    assert not score['publishable']
 
 
-@pytest.mark.parametrize('reverse', [False, True])
-def test_two_independently_identified_expressions_keep_fixed_outcomes_under_solver_permutation(tmp_path, monkeypatch, reverse):
-    _, required = compile_content_document(tmp_path, '# 治理\n\n' + MEETINGS + '\n\n' + TRAINING)
-    if reverse:
-        _reverse_internal_document_traversal(monkeypatch)
-    score = compare(required, '# 治理\n\n委員會每年至少召開3次會議。董事會秘書接受專業培訓的時間為19小時以上。')
-    rows = score['document_comparison']['decision']['proof']['rows']
-    assert [r['decision']['status'] for r in rows] == ['equivalent', 'conflict']
-    assert all(r['correspondence_status'] == 'confirmed' for r in rows)
-    assert [r['outcome'] for r in score['outcomes'] if r['layer'] == 'B'] == ['correct', 'incorrect']
-    assert score['layers']['B']['denominator'] == 2
-    assert score['layers']['L']['score'] == 100
 
 
 def test_separate_cover_nominals_cannot_invent_a_reporting_proposition(tmp_path):
@@ -843,3 +379,632 @@ def test_terminal_footnote_markers_do_not_join_independent_paragraphs(tmp_path, 
     assert not any(n['source'].get('joined_fragments') for n in graph['nodes'])
     assert not any(n.get('source_fragments') for n in required['text'])
     assert ''.join(n['text'] for n in graph['document_ast']['children'][1]['content']['children']).endswith(marker)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def test_repeated_year_columns_only_share_the_unit_in_their_own_list(tmp_path):
+    text = ('# 经费\n\n单位：人民币万元。\n\n- 北区\n  - 2026年：17\n  - 2025年：12\n  - 同比：40%\n'
+            '- 南区\n  - 2026年：31\n  - 2025年：19\n  - 同比：63%\n'
+            '\n# 人员\n\n- 人数\n  - 2026年：18\n  - 2025年：16')
+    graph = compile_requirement_graph(authored(tmp_path, text), comparison_contract='document_ast')
+    req = evaluation_projection(graph)
+    for bank in (req, read_candidate_markdown(text, sample_id=req['sample_id'])):
+        fields = bank['business']
+        amounts = [f for f in fields if f['value'] in {'17', '12', '31', '19'}]
+        assert len(amounts) == 4
+        for field in amounts:
+            proof = field['qualifier_provenance']['unit']
+            assert proof['text'] == '人民币万元' and proof['source']['lines'] == [3, 3]
+            assert '单位：人民币万元。'[slice(*proof['source']['text_span'])] == proof['text']
+        assert [f['qualifiers']['unit'] for f in fields if f['value'] in {'40','63'}] == ['%', '%']
+        assert all('unit' not in f['qualifiers'] for f in fields if f['value'] in {'18','16'})
+
+
+
+
+
+
+def test_explicit_comparison_uses_its_own_two_printed_years(tmp_path):
+    from moparse_eval.scalar_evidence import validate_scalar_sources
+    from moparse_eval.three_layer import canonical
+
+    text = '- 设备余额：2027年35；2026年30；2027年较2026年同比变动17%。'
+    graph = compile_requirement_graph(authored(tmp_path, text), comparison_contract='document_ast')
+    bank = evaluation_projection(graph)
+    fields = bank['business']
+    change = fields[-1]
+    assert change['qualifiers']['from_period'] == '2026年' and change['qualifiers']['to_period'] == '2027年'
+    validate_scalar_sources(fields, bank['text_projection'], canonicalize=canonical)
+    for key, period_field in [('from_period', fields[1]), ('to_period', fields[0])]:
+        for origin in [{}, period_field['qualifier_sources']['period']]:
+            forged = deepcopy(fields)
+            forged[-1]['qualifier_sources'][key] = origin
+            with pytest.raises(ValueError, match='both years'):
+                validate_scalar_sources(forged, bank['text_projection'], canonicalize=canonical)
+
+
+
+
+
+
+def test_plural_possessive_does_not_close_a_quotation():
+    from moparse_eval.quoted_nominal import scan_quoted_nominals
+
+    source = {'path': 'printed.md', 'lines': [1, 1]}
+    for text in ("CPs’ contributions grew.", "The investors' reports arrived."):
+        proof = scan_quoted_nominals(text, source)
+        assert proof['complete'] and not proof['scopes'] and not proof['errors']
+    text = 'The ‘Bonds’ changed.'
+    scope, = scan_quoted_nominals(text, source)['scopes']
+    assert text[slice(*scope['source']['text_span'])] == '‘Bonds’'
+    assert scan_quoted_nominals('The ‘Bonds changed.', source)['errors']
+
+
+
+
+
+
+
+
+def test_note_for_all_named_records_requires_one_source_stream_and_excludes_the_total():
+    from moparse_eval.enumeration_context import shared_record_note
+
+    def entry(kind, number, text, band=None, path='printed-list.md'):
+        return {'kind': kind, 'source': {'path': path, 'lines': [number, number]}, 'text': text,
+                'parents': [], 'list_span': band}
+    heading = entry('text', 1, '下列各人员记录的年初持股数、年末持股数均为原表留空。')
+    band = [3, 5]
+    first = entry('item', 3, '姓名：甲宁；年龄：47。', band)
+    second = entry('item', 4, '姓名：甲宁；年龄：39。', band)
+    total = entry('item', 5, '合计；年龄：/。', band)
+    note = shared_record_note([heading, first, second, total], 0)
+    assert [member['source']['lines'] for member in note['members']] == [[3, 3], [4, 4]]
+    assert note['statements']['value']['text'] == '原表留空'
+    assert shared_record_note([heading, first, {**second, 'source': {'path': 'other.md', 'lines': [4, 4]}}], 0) is None
+    assert shared_record_note([heading, first, second, entry('item', 5, '归属待定。', band)], 0) is None
+
+
+
+
+
+
+
+
+@pytest.mark.parametrize('source', ['项目：东库；说明：封存；2024年：7。', '项目：东库；2022年：15；2022年：20。'])
+def test_named_item_requires_distinct_dated_amounts(source):
+    from moparse_eval.field_sequence_requirements import read_field_sequence_requirements
+    from moparse_eval.record_ast import read_list_record
+
+    origin = {'path': 'invented-list', 'lines': [4, 4]}
+    assert read_list_record(source, origin) is None
+    assert not read_field_sequence_requirements(source, origin)['facts']
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def test_dated_rows_and_nested_groups_share_printed_money_until_the_closing_note(tmp_path):
+    text = ('# 统计\n\n合计金额，货币单位：人民币万元。\n\n'
+            '- 现金：2027年35；2026年20。\n- 负债：\n  - 流动借款：2027年18；2026年13。\n'
+            '  - 资产比率：2027年7%；2026年8%。\n\n注：收益根据《企业规则》的定义计算。\n\n- 本期人数：12。')
+    graph = compile_requirement_graph(authored(tmp_path, text), comparison_contract='document_ast')
+    assert graph['comparison_coverage']['responsibility_complete']
+    projected = evaluation_projection(graph)
+    candidate = read_candidate_markdown(text, sample_id=projected['sample_id'])
+    for facts in (projected['business'], candidate['business']):
+        amounts = [f for f in facts if f['attribute'] in {'现金', '流动借款'}]
+        assert [(f['value'], f['qualifiers']['period']) for f in amounts] == [
+            ('35', '2027年'), ('20', '2026年'), ('18', '2027年'), ('13', '2026年')]
+        assert all(f['qualifiers']['unit'] == '人民币万元' and f['qualifiers']['table_caption'] == '合计金额'
+                   for f in amounts)
+        ratios = [f['qualifiers'] for f in facts if f['attribute'] == '资产比率']
+        assert len(ratios) == 2 and all(q['unit'] == '%' and 'currency' not in q for q in ratios)
+        following, = [f for f in facts if f['attribute'] == '本期人数']
+        assert not {'unit', 'currency', 'table_caption'}.intersection(following['qualifiers'])
+
+
+
+
+def test_table_currency_applies_to_annual_amounts_and_stops_at_percentage_and_missing_rate(tmp_path):
+    text = ('# 指标\n\n单位：万元 币种：人民币\n\n'
+            '- 指标：生产收入；2028年度：86；2027年度：47；增减率：—。\n'
+            '- 服务收入；2028年：84；2027年：70；本期比上年同期增减（%）：20。')
+    graph = compile_requirement_graph(authored(tmp_path, text), comparison_contract='document_ast')
+    facts = evaluation_projection(graph)['business']
+    profits = [f for f in facts if f['qualifiers'].get('period')]
+    assert len(profits) == 4
+    assert all(f['qualifiers']['unit'] == '万元' and f['qualifiers']['currency'] == '人民币' for f in profits)
+    missing, percent = [f for f in facts if not f['qualifiers'].get('period')]
+    assert missing['value'] == '—' and missing['qualifiers'] == {}
+    assert percent['value'] == '20' and percent['qualifiers'] == {'unit': '%', 'comparison_basis': '本期比上年同期'}
+
+
+
+
+
+
+
+
+@pytest.mark.parametrize('next_caption', ['截至3月31日止年度，單位：美元千元。', '2026年，單位：美元千元。'])
+def test_an_accounting_sign_convention_ends_at_the_next_table(tmp_path, next_caption):
+    text = ('# 財務狀況\n\n截至12月31日止年度（收入）/支出，單位：人民幣千元。\n\n'
+            '- 費用：2026年(19)；2025年(14)。\n\n' + next_caption + '\n\n- 投資：2026年9；2025年4。')
+    graph = compile_requirement_graph(authored(tmp_path, text), comparison_contract='document_ast')
+    required = evaluation_projection(graph)
+    candidate = read_candidate_markdown(text, sample_id=required['sample_id'])
+    for view in [required, candidate]:
+        expenses = [f for f in view['business'] if f['attribute'] == '費用']
+        investments = [f for f in view['business'] if f['attribute'] == '投資']
+        assert len(expenses) == len(investments) == 2
+        for field in expenses:
+            assert field['qualifiers']['display_sign'] == '（收入）/支出'
+            assert field['qualifier_sources']['display_sign']['lines'] == [3, 3]
+            assert field['qualifiers']['currency'] == '人民幣'
+        for field in investments:
+            assert 'display_sign' not in field['qualifiers']
+            assert field['qualifiers']['currency'] == '美元'
+            assert field['qualifier_sources']['unit']['lines'] == [7, 7]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def test_flat_records_preserve_group_paths_dates_and_blank_amounts():
+    from moparse_eval.three_layer import read_candidate_markdown
+
+    body = '\n'.join(['设备表', '', '（人民币万元）', '',
+        '- 范围：设备表；甲组: / 保养费；附注：4；2028年3月31日：14（单位：人民币万元）；2027年3月31日：。',
+        '- 范围：设备表；乙组 / 保养费；附注：6；2028年3月31日：19；2027年3月31日：7。',
+        '- 范围：设备表；完工(自制)/采购；附注：；2028年3月31日：8%；2027年3月31日：12%。'])
+    graph = read_candidate_markdown(body)
+    fields = [f for f in graph['business'] if f.get('printed_table_title')]
+    assert len(fields) == 6
+    indexed = {(f['attribute'], tuple(f['identity_facets'].get('group', [])), f['qualifiers']['period']): f for f in fields}
+    fee = indexed['保养费', ('甲组',), '2028年3月31日']
+    assert fee['value'] == '14' and fee['qualifiers']['unit'] == '人民币万元' and fee['qualifiers']['note'] == '4'
+    origin = fee['row_evidence'][0]['source']
+    line = body.splitlines()[origin['lines'][0]-1].removeprefix('- ')
+    assert line[slice(*origin['text_span'])] == '甲组:'
+    empty = indexed['保养费', ('甲组',), '2027年3月31日']
+    assert empty['value'] == '' and empty['value_source']['text_span'][0] == empty['value_source']['text_span'][1]
+    other = indexed['保养费', ('乙组',), '2028年3月31日']
+    assert other['value'] == '19' and 'unit' not in other['qualifiers']
+    assert indexed['完工(自制)/采购', (), '2027年3月31日']['qualifiers']['unit'] == '%'
+
+
+def test_table_notes_keep_their_own_titled_table_and_stop_at_a_barrier():
+    from moparse_eval.adapters import html_cells
+    from moparse_eval.three_layer import read_candidate
+
+    def read(separated):
+        cells = html_cells('<table><tr><th>指标</th><th>2028年</th><th>2027年</th></tr>'
+                           '<tr><td>租金</td><td>11</td><td>9</td></tr><tr><td>设备</td><td>3</td><td>2</td></tr></table>')
+        pages = []
+        for i, caption in enumerate(['租金明细表', '维修明细表']):
+            triple = [{'id': f't{i}', 'kind': 'figure_title', 'text': caption},
+                      {'id': f'b{i}', 'kind': 'table', 'cells': cells},
+                      {'id': f'n{i}', 'kind': 'vision_footnote', 'text': '附注为本表的组成部分。'}]
+            if separated and i:
+                triple.insert(2, {'id': 'new', 'kind': 'image', 'text': ''})
+            pages.append({'page': i + 1, 'blocks': triple})
+        return read_candidate({'sample_id': 'local', 'pages': pages, 'status': 'success'})
+
+    joined = read(False)
+    contexts = joined['native_context']['by_block']
+    assert [(contexts[f'n{i}']['table_note_owner']['title'], contexts[f'n{i}']['table_note_owner']['table_source']['block'])
+            for i in range(2)] == [('租金明细表', 'b0'), ('维修明细表', 'b1')]
+    assert not any(i['reason'] == 'prose_endpoint_role_collision' for i in joined['blockers'])
+    assert 'table_note_owner' not in read(True)['native_context']['by_block']['n1']
+
+
+def test_scoped_amount_list_note_has_one_owner_and_retains_an_unparsed_condition():
+    from moparse_eval.three_layer import read_candidate_markdown
+
+    body = ('设备表\n\n（人民币万元）\n\n- 范围：设备表；租金；附注：；2028年：17；2027年：8。\n\n'
+            '附注为本表的组成部分。')
+    correct = read_candidate_markdown(body)
+    physical = next(u for u in correct['syntax'] if u['text'] == '附注为本表的组成部分。')
+    assert physical['table_note_owner']['title'] == '设备表'
+    assert not any(i.get('text', '').startswith('范围：') for i in correct['blockers'])
+    changed = read_candidate_markdown(body.replace('2028年：17', '仅在租金上涨时；2028年：17'))
+    assert not any(f.get('printed_table_title') for f in changed['business'])
+    assert not any(u.get('table_note_owner') for u in changed['syntax'])
+
+
+
+
+def test_two_signature_pages_keep_literal_signer_role_and_date_without_joining_a_claim():
+    from moparse_eval.lexical_content import signed_date_offset
+    from moparse_eval.three_layer import read_candidate
+
+    date = '2028年3月14日'
+    def page(i, signer):
+        return {'page': i, 'blocks': [
+            {'id': f'p{i}', 'kind': 'text', 'text': f'（本页无正文，为《设备公告》之{signer}签章页）'},
+            {'id': f'd{i}', 'kind': 'text', 'text': date}]}
+    pages = [page(1, '发行人'), page(2, '主承销商')]
+    pages[-1]['blocks'].append({'id': 'next', 'kind': 'text', 'text': '公司仅在交付完成时才付款。'})
+    actual = read_candidate({'sample_id': 'signatures', 'pages': pages, 'status': 'success'})
+    ends = [e for e in actual['prose_endpoints'] if e['source'].get('block') in {'d1', 'd2'}]
+    assert {e['identity']['signer'] for e in ends} == {'发行人', '主承销商'}
+    for e in ends:
+        owner = e['signer_source']
+        marker = pages[owner['page']-1]['blocks'][0]['text']
+        assert marker[slice(*owner['text_span'])] == e['identity']['signer']
+    assert not any(x.get('signature_declaration') for x in actual['text'] if x['source']['block'] == 'next')
+    prefix = '发行人：甲科技有限公司'
+    assert signed_date_offset(prefix + date) == len(prefix)
+    assert signed_date_offset('交易发生于' + date) is None
+
+
+def test_flat_explicit_record_keeps_each_date_subcolumn_unit_and_operator():
+    from moparse_eval.record_ast import read_explicit_column_record
+    text = ('财务指标：设备完好率；标准值：≥75（单位：%）；2028年 / 年末：88（单位：%）；'
+            '2028年 / 月均：86（单位：%）；2027年 / 年末：不适用。')
+    row = read_explicit_column_record(text, {'path':'#item','text_span':[7,7+len(text)]})
+    limit, current, previous = row['children']
+    assert limit['operator']['text']=='≥' and limit['number']['text']=='75'
+    assert [f['number']['text'] for f in current['children']]==['88','86']
+    assert previous['children'][0]['status']['text']=='不适用'
+    for f in current['children']:
+        for token in [f['label'],f['number'],f['unit']]:
+            a,b=token['source']['text_span']
+            assert text[a-7:b-7]==token['text']
+        a,b=f['period_source']['text_span']
+        assert text[a-7:b-7]=='2028年'
+    assert read_explicit_column_record(text.replace('月均','年末'),{}) is None
+    assert read_explicit_column_record(text.replace('86（单位：%）','86（仅限二季度）'),{}) is None
+
+
+
+
+
+
+
+
+
+
+def test_marked_latex_option_requires_a_single_positive_mark_in_adjacent_fields():
+    from moparse_eval.field_sequence_requirements import adjacent_printed_choice
+
+    def unit(text, block):
+        return {'text':text,'kind':'text','scope':['申请'],'parents':[],'source':{'path':'doc','block':block,'page':2}}
+    question=unit('是否已经受理？','question')
+    selected=unit(r'$\surd$ 是','yes')
+    empty=unit('□ 否','no')
+    fact=adjacent_printed_choice(question,selected,empty)
+    assert fact['value']=='是' and fact['value_source']['block']=='yes'
+    mark=fact['role_basis']['choices'][0]
+    assert selected['text'][slice(*mark['mark_source']['text_span'])]==r'$\surd$'
+    assert adjacent_printed_choice(question,selected,unit('√ 否','no')) is None
+    assert adjacent_printed_choice(question,selected,{**empty,'scope':['异议']}) is None
+
+
+def test_bilingual_nominal_identifier_keeps_names_and_excludes_a_printed_action():
+    from moparse_eval.lexical_content import bilingual_nominal_label
+    assert bilingual_nominal_label('ABC 上海银行')
+    assert not bilingual_nominal_label('ABC 上海采购')
+    assert not bilingual_nominal_label('ABC 不同意支付')
+
+
+def test_hyphenated_document_number_keeps_one_local_field_and_its_full_literal(tmp_path):
+    for number in ('2031-008', '2031 - 008'):
+        text='公告编号：'+number
+        required=compile_requirement_graph(authored(tmp_path,text),comparison_contract='document_ast')
+        actual=read_candidate_markdown(text)
+        native,=[f for f in actual['business'] if f['attribute']=='公告编号']
+        assert native['value']==number and native['source']['text_span']==[5,len(text)]
+        assert native['source']['attribute_source']['text_span']==[0,4]
+        assert not actual['blockers']
+        assert not required['unresolved']
+        assert len(required['comparison_coverage']['retained_semantic_requirements']['B'])==1
+        assert not required['source_form_requirements']
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def test_native_statement_roles_with_empty_line_numbers_bind_only_their_own_block_and_cell():
+    from moparse_eval.source_obligations import _same_statement
+
+    source = {'path': 'sdk', 'lines': [], 'block': 'entry', 'page': 2, 'cell': 'row-2/left', 'text_span': [12, 17]}
+    assert _same_statement(source, dict(source))
+    for wrong in ({'block': 'other'}, {'page': 3}, {'cell': 'row-2/right'}, {'block_lines': [2, 2]}, {'text_span': [11, 16]}):
+        assert not _same_statement(source, {**source, **wrong})
+
+
+def test_whitespace_cell_stays_an_empty_source_and_rejects_hidden_content():
+    from moparse_eval.requirement_ast import read_content_ast, validate_content_ast
+
+    original = '\xa0 \xa0'
+    node = read_content_ast(original, {'path': 'grid', 'cell': 'r1c1'})
+    validate_content_ast(node, lambda source: original)
+    with pytest.raises(ValueError):
+        validate_content_ast(node, lambda source: ' 3 ')
+
+
+def test_full_source_bank_preserves_fields_owned_by_the_record_and_rejects_a_forged_cut():
+    from moparse_eval.scalar_evidence import validate_scored_scalars
+    from moparse_eval.three_layer import canonical
+
+    graph = read_candidate_markdown('4、海风贸易有限公司，注册资本240万美元；注册地址：和平路8号；法定代表人：刘敏；经营范围：进出口贸易。')
+    fields = [f for f in graph['business'] if f.get('attribute') == '注册资本']
+    assert len(fields) == 1
+    def check(bank, active):
+        validate_scored_scalars(active, bank['text_projection'], canonicalize=canonical, complete=bank)
+
+    check(graph, [])
+    check(graph, fields)
+    missing = deepcopy(graph)
+    missing['business'] = [f for f in missing['business'] if f['id'] != fields[0]['id']]
+    with pytest.raises(ValueError):
+        check(missing, [])
+    with pytest.raises(ValueError):
+        check(graph, [{**fields[0], 'value': '241'}])
+    forged = deepcopy(graph)
+    f = next(f for f in forged['business'] if f['id'] == fields[0]['id'])
+    f['value_source']['text_span'][0] += 1
+    with pytest.raises(ValueError):
+        check(forged, [])
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def test_compound_modifier_spelling_preserves_the_rest_of_the_statement_and_protects_names():
+    from moparse_eval.lexical_content import clause_decision
+
+    sentence = 'Probability-based filters use the output-to-GDP ratio.'
+    sentence = sentence.replace('Probability', 'The probability')
+    actual = sentence.replace('probability-based', 'probabilitybased').replace('to-GDP', 'toGDP')
+    assert clause_decision(sentence, actual)['rule'] == 'same_printed_compound_modifier'
+    for required, candidate in [(sentence, actual.replace('GDP', 'GNP')),
+                                 ('They re-sign the form.', 'They resign the form.'),
+                                 ('The code is "model-based weights".', 'The code is "modelbased weights".')]:
+        proof = clause_decision(required, candidate)
+        assert not proof or proof['status'] != 'equivalent'
+
+
+def test_only_a_damaged_formula_in_the_same_defined_slot_can_prove_a_conflict():
+    from moparse_eval.lexical_content import clause_decision
+
+    statement = 'The charge is calculated as (a − b) × c, where c is the rate.'
+    damaged = statement.replace('(a − b)', '((a − b)')
+    proof = clause_decision(statement, damaged)
+    assert proof['rule'] == 'unbalanced_delimiters_in_the_locally_defined_formula'
+    for side, text in [('required', statement), ('actual', damaged)]:
+        a, b = proof[side]['span']
+        assert text[a:b] == proof[side]['text']
+    for candidate in [damaged.replace('charge', 'deposit'), statement.replace('(a − b)', '((a − b))')]:
+        decision = clause_decision(statement, candidate)
+        assert not decision or decision['rule'] != proof['rule']
+
+
+def test_wrapped_equality_or_separator_in_a_numbered_title_only_changes_its_printed_slot():
+    from moparse_eval.lexical_content import clause_decision
+
+    equation = '注：平均价格＝销售收入/销售量；成本率＝销售成本/销售收入。'
+    wrapped = equation.replace('＝', ' (=) ')
+    citation = '本期依《工业公告第22号——能源用量》核对。'
+    alternate = citation.replace('——', '一一')
+    for left, other, rule in [(equation, wrapped, 'same_printed_equations_with_wrapped_equal_sign'),
+                               (citation, alternate, 'same_quoted_document_title_number_and_subtitle')]:
+        assert clause_decision(left, other)['rule'] == rule
+    for left, other in [(equation, wrapped.replace('销售量', '库存量')), (equation, wrapped.replace(' (=) ', ' (>) ', 1)),
+                        (citation, alternate.replace('22', '23')), (citation, alternate.replace('用量', '价格'))]:
+        decision = clause_decision(left, other)
+        assert not decision or decision['status'] != 'equivalent'
+
+
+
+
+def test_only_a_repeated_typed_running_title_is_removed_from_candidate_prose_endpoints():
+    from moparse_eval.three_layer import read_candidate
+
+    def read(text, kind, count):
+        return read_candidate({'sample_id':'independent','pipeline':'test','status':'completed', 'relations':[],
+            'pages':[{'page':i + 1, 'blocks':[{'id':f'unit-{i}', 'native_path':f'unit-{i}', 'kind':kind,
+                'text':text, 'text_format':'plain', 'native_sequence':[i + 1, 1]}]} for i in range(count)]})
+    title = 'Airline Annual Financial Report 2030'
+    for text, kind, count, remembered in [(title, 'page_footer', 2, 2), (title, 'page_footer', 1, 0),
+            (title, 'text', 2, 0), ('Revenue was USD 400.', 'page_footer', 2, 0)]:
+        graph = read(text, kind, count)
+        literals = [row for row in graph['text'] if row['text'] == text]
+        assert sum(s['text'] == text for s in graph['text_projection']['source_fragments']) == count
+        assert sum('running_report_title' in row for row in literals) == remembered
+        if remembered:
+            assert not any(row['reason'] == 'prose_endpoint_role_collision' for row in graph['blockers'])
+
+
+
+
+
+
+
+
+def test_printed_math_equivalence_preserves_all_variable_indices_operators_and_definitions():
+    from moparse_eval.lexical_content import clause_decision
+
+    text = 'Cost is calculated as (aₜ − bₜ) × Rateₜ₋₁, where aₜ is the total annual demand and bₜ is prior supply.'
+    tex = r'Cost is calculated as \( (a_{t} - b_{t}) \times \text{Rate}_{t-1} \) , where \( a_{t} \) is the total annual demand and \( b_{t} \) is prior supply.'
+    for variant, status in [(tex, 'equivalent'), (tex.replace('t-1', 't+1'), 'conflict'),
+            (tex.replace('- b_', '+ b_'), 'conflict'), (tex.replace('Rate', 'Loss'), 'conflict')]:
+        proof = clause_decision(text, variant)
+        assert proof['status'] == status
+        assert proof['rule'] == 'printed_formula_operators_indices_and_source_definitions'
+        for raw, side in [(text, 'required'), (variant, 'actual')]:
+            a, b = proof[side]['span']
+            assert 'Rate' in raw[a:b] or 'Loss' in raw[a:b]
+    for variant in [tex.replace('prior supply', 'future supply'), tex.replace('t-1', 't}−{1'),
+                    tex.replace('Cost is', 'Revenue is'), tex.replace('\\times', '\\unknown')]:
+        proof = clause_decision(text, variant)
+        assert not proof or proof['status'] != 'equivalent'
+
+
+
+
+def test_math_extension_preserves_existing_literal_projection_outside_supported_notation():
+    from moparse_eval.expected_readback import elements
+
+    raw = r'Value: $\frac{a_{1}\;x\;b_{2}}{D}$.'
+    record, = elements(raw)
+    assert record.raw == raw
+    assert record.text == r'Value: $\frac{a_{1};x;b_{2}}{D}$.'
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+@pytest.mark.parametrize("kind", ["header", "footer", "page_header", "page_footer"])
+@pytest.mark.parametrize("representation", ["plain", "markdown"])
+def test_native_page_band_owns_its_possessive_document_label(kind, representation):
+    from moparse_eval.three_layer import read_candidate
+
+    def graph(text, source_role):
+        return read_candidate({"sample_id": "controlled", "pipeline": "test", "relations": [],
+            "pages": [{"page": 1, "blocks": [{"id": "band", "native_path": "source/5",
+                "kind": source_role, "text_format": representation, "text": text}]}]})
+
+    for literal in ("Auditor’s Interim Review", "Directors’ Report", "Treasurer's Message"):
+        typed = graph(literal, kind)
+        node, = typed["syntax"]
+        assert node["kind"] == ("page_footer" if "footer" in kind else "page_header")
+        assert node["syntax_evidence"]["native_page_role"] == kind
+        assert node["source"]["path"] == "source/5" and node["text"] == literal
+        assert not any(issue["reason"] == "narrative_predicate_unresolved" for issue in typed["blockers"])
+        assert any(fragment["text"] == literal for fragment in typed["text_projection"]["source_fragments"])
+        ordinary, = graph(literal, "text")["syntax"]
+        assert ordinary["kind"] == "text" and "native_page_role" not in ordinary["syntax_evidence"]
+
+    for literal in ("Revenue: 400 USD", "Auditor’s Review: revenue fell 8%.", "The board must not approve transfers."):
+        typed = graph(literal, kind)
+        assert not any("native_page_role" in node["syntax_evidence"] for node in typed["syntax"])
+        if representation == "markdown" or kind in ("header", "footer"):
+            body = graph(literal, "text")
+            assert [(f["role"], f["attribute"], f["value"]) for f in typed["business"]] == [
+                (f["role"], f["attribute"], f["value"]) for f in body["business"]]

@@ -25,6 +25,7 @@ _EXTRA_FORMS = {
     "prepare": ("prepared", "preparing"), "perform": ("performed", "performing"),
     "retain": ("retained", "retaining"), "obtain": ("obtained", "obtaining"),
     "achieve": ("achieved", "achieving"), "run": ("run", "running"),
+    "begin": ("begun", "beginning"), "bear": ("borne", "bearing"),
 }
 
 
@@ -76,7 +77,7 @@ def read_active_aspect_clause(reader, start, end, actor=None):
     aspect = "perfect" if aux in {"have", "has", "had"} else "progressive"
     forms = perfect if aspect == "perfect" else progressive
     if printed not in forms:
-        if aux in {"am", "is", "are", "was", "were"} and printed in perfect:
+        if aux in {"am", "is", "are", "was", "were"} and (printed in perfect or printed == "born"):
             raise _Unknown("active_aspect_passive_or_adjectival_participle_unresolved")
         unknown_form = re.search(r"(?:ed|en|ing)$" if aspect == "perfect" else r"ing$", printed)
         if printed in perfect or printed in progressive or unknown_form:
@@ -116,7 +117,7 @@ def read_active_aspect_clause(reader, start, end, actor=None):
         lo, hi = reader.trim(word.end(), b)
         if lo == hi and shared is not None:
             lo, hi = shared
-        if lo == hi:
+        if lo == hi and forms[word[0].casefold()] != "begin":
             raise _Unknown("active_aspect_object_unresolved")
         if _AUXILIARY.search(text, lo, hi):
             raise _Unknown("active_aspect_embedded_scope_unresolved")

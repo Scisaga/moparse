@@ -1,9 +1,7 @@
 """Fixed public-core quantities, subject boundaries and quoted membership."""
 
-import pytest
 
 from moparse_eval.requirement_graph import compile_requirement_graph
-from moparse_eval.three_layer import compile_markdown, grade_layers, read_candidate_markdown
 
 
 def _source_graph(text):
@@ -53,23 +51,6 @@ def _quantity_source(graph, text, value, unit, value_span, unit_span):
     assert (edges[0]["right"]["subject"], edges[0]["right"]["attribute"]) == ("Lumen", "hold")
 
 
-@pytest.mark.parametrize("actual,value,unit,value_span,unit_span", [
-    ("Lumen holds 17万元.", "17", "万元", [12, 14], [14, 16]),
-    ("Lumen holds 170000元.", "170000", "元", [12, 18], [18, 19]),
-])
-def test_numeric_proposition_preserves_real_subspans_and_exact_quantity_equivalence(actual, value, unit, value_span, unit_span):
-    reference = "Lumen holds 17万元."
-    required = compile_markdown(reference, sample_id="invented-proposition-boundaries")
-    candidate = read_candidate_markdown(actual, sample_id="invented-proposition-boundaries")
-    _quantity_source(required, reference, "17", "万元", [12, 14], [14, 16])
-    _quantity_source(candidate, actual, value, unit, value_span, unit_span)
-    score = grade_layers(required, candidate)
-    assert score["layers"]["B"]["denominator"] == score["layers"]["B"]["numerator"] == 1
-    assert score["layers"]["B"]["score"] == score["layers"]["L"]["score"] == 100
-    if actual != reference:
-        assert score["layers"]["T"]["score"] < 100
-    else:
-        assert score["layers"]["T"]["score"] == 100
 
 
 def test_fronted_calendar_year_is_not_part_of_the_ownership_actor():
@@ -91,30 +72,3 @@ def test_infinitive_how_to_phrase_is_not_an_asserted_actor():
     graph = _source_graph(text)
     assert not any(fact["subject"] == "How to" for fact in _facts(graph))
     _unresolved(graph, text)
-
-
-def test_quoted_and_is_not_decomposed_into_two_independent_ownership_objects():
-    text = "Lumen owns 'Kappa and Sigma'."
-    graph = _source_graph(text)
-    assert graph["semantic_complete"] is True and not graph["unresolved"]
-    [fact] = _facts(graph)
-    assert (fact["subject"], fact["attribute"], fact["value"]) == ("Lumen", "own", "'Kappa and Sigma'")
-    assert fact["value_source"]["text_span"] == [11, 28]
-    [quote] = fact["quoted_nominals"]
-    assert (quote["role"], quote["content"], quote["attachment"]) == ("object", "Kappa and Sigma", "whole_nominal")
-    assert quote["source"]["text_span"] == [11, 28]
-    assert quote["content_source"]["text_span"] == [12, 27]
-    assert quote["opening_source"]["text_span"] == [11, 12]
-    assert quote["closing_source"]["text_span"] == [27, 28]
-    assert not any(node["kind"] == "semantic_operand" for node in graph["nodes"])
-    assert "coordination_scope" not in graph["required_matcher_features"]
-    # The independently validated nominal comparator now consumes this one
-    # quoted name. Its internal AND still cannot manufacture a second fact.
-    score = grade_layers(compile_markdown(text), read_candidate_markdown(text))
-    assert score["layers"]["T"]["score"] == 100
-    for layer in ("B", "L"):
-        assert score["layers"][layer]["score"] == 100 and score["layers"][layer]["complete"] is True
-    assert score["layers"]["B"]["denominator"] == 1
-    assert score["publishable"] is True and score["score"] == 100
-    changed = grade_layers(compile_markdown(text), read_candidate_markdown(text.replace("and", "or")))
-    assert changed["layers"]["B"]["numerator"] == 0

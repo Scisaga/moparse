@@ -4,30 +4,9 @@ from copy import deepcopy
 
 import pytest
 
-from moparse_eval.expected_report import validate_evidence
-from moparse_eval.requirement_graph import compile_requirement_graph, evaluation_projection, validate_requirement_graph
+from moparse_eval.requirement_graph import compile_requirement_graph
 from moparse_eval.source_obligations import audit_source_obligations
-from moparse_eval.three_layer import grade_layers, read_candidate_markdown
 from tests.unit.test_cjk_circumstance_contract import authored
-
-
-@pytest.mark.parametrize('label,value', [('Coverage of local and regional hospitals', '88%.'),
-                                       ('Large and small associations served', '61%+.')])
-def test_explicit_scalar_keeps_its_literal_key_value_and_one_binding(tmp_path, label, value):
-    text = '# Metrics\n\n' + label + ': ' + value
-    original = authored(tmp_path, text)
-    graph = compile_requirement_graph(original, comparison_contract='document_ast')
-    validate_requirement_graph(graph, expected=original)
-    assert graph['source_form_requirements'] == []
-    required = evaluation_projection(graph)
-    assert [(f['subject'], f['attribute'], f['value']) for f in required['business']] == [('', label, value)]
-    assert graph['comparison_coverage']['responsibility_complete']
-    for candidate, expected_b in [(text, 'correct'), (text.replace(value[:2], '57'), 'incorrect')]:
-        result = grade_layers(required, read_candidate_markdown(candidate, sample_id=required['sample_id']))
-        assert result['layers']['B']['denominator'] == result['layers']['L']['denominator'] == 1
-        assert [r['outcome'] for r in result['outcomes'] if r['layer'] == 'B'] == [expected_b]
-        assert [r['outcome'] for r in result['outcomes'] if r['layer'] == 'L'] == ['correct']
-        validate_evidence(result)
 
 
 @pytest.mark.parametrize('mutation', ['delete', 'wrong_label', 'borrow_value'])

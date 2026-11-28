@@ -6,9 +6,7 @@ objects. Neither is an editable reference or a corpus validation result.
 
 from __future__ import annotations
 
-import argparse
 import copy
-import hashlib
 import json
 import re
 import xml.etree.ElementTree as ET
@@ -68,7 +66,8 @@ def _sources(expected: dict[str, Any]) -> list[dict[str, Any]]:
         field_fragments = []
         parts = plan["fragments"] if plan else [{"text": text, "source": reference, "syntax": "whole"}]
         for part in parts:
-            body = plan_field_body(part["text"], part["source"]) if target["kind"] not in {"heading", "table", "image_caption"} else None
+            body = (plan_field_body(part["text"], part["source"]) if part["syntax"] != "glossary_definition"
+                    and target["kind"] not in {"heading", "table", "image_caption"} else None)
             if body:
                 field_fragments.append({"text": body["label"], "source": body["label_source"], "syntax": "field_label"})
                 from .cjk_narrative_requirements import join_following_explanations
@@ -92,11 +91,12 @@ def _sources(expected: dict[str, Any]) -> list[dict[str, Any]]:
                        "target_id": target["id"], "has_children": target.get("has_children", False),
                        "parents": copy.deepcopy(target.get("parents", []))})
         if target["kind"] in {"heading", "image_caption"} and text:
+            from .lexical_content import legal_name_label
             from .narrative_requirements import read_narrative
             from .proposition_requirements import read_propositions
 
-            result[-1]["contains_explicit_statement"] = bool(
-                read_propositions(text, reference)["matched"] or read_narrative(text, reference)["logic"])
+            result[-1]["contains_explicit_statement"] = (not (target["kind"] == "image_caption" and legal_name_label(text))
+                and bool(read_propositions(text, reference)["matched"] or read_narrative(text, reference)["logic"]))
         for cell in target.get("cells", []):
             source = {**reference, "cell": cell.get("id", cell.get("native_path")),
                       "row": cell.get("row"), "column": cell.get("col")}
@@ -182,6 +182,21 @@ def _literal_source(sources, source, text):
 
 def _node_sources(node):
     return list(_walk_sources(node))
+
+
+def _text_contains_fragment(node, fragment):
+    """A single literal can print both the label and its independently inventoried body."""
+    if node.get('kind') != 'text' or fragment.get('kind') != 'fragment':
+        return False
+    origin, cut = node['source'], fragment['source']
+    if origin.get('joined_fragments') or node.get('source_fragments') or 'text_span' not in cut:
+        return False
+    if any(origin.get(k) != cut.get(k) for k in ('path', 'lines', 'cell', 'block', 'native_path', 'block_lines')):
+        return False
+    start, end = origin.get('text_span', (0, len(node['text'])))
+    a, b = cut['text_span']
+    return (end - start == len(node['text']) and start <= a < b <= end
+            and node['text'][a - start:b - start] == fragment['text'])
 
 
 def _normalize_fact(fact, sources):
@@ -380,10 +395,21 @@ def compile_requirement_graph(expected: dict[str, Any], *, comparison_contract: 
                          if key not in {"text", "business", "relations", "blockers", "pending_requirements", "requirement_ledger",
                                         "logical_statements", "semantic_operands", "semantic_operand_relations", "required_matcher_features",
                                         "explicit_references", "reference_roles", "reference_dispositions"}}}
+    if comparison_contract == 'document_ast':
+        from .printed_text import complete_literal_owners
+
+        initial_audit = audit_source_obligations(inventory, graph, literal_only=True)
+        primary = complete_literal_owners(text_nodes, inventory, initial_audit)
+        if primary is not text_nodes:
+            text_nodes = primary
+            graph['nodes'] = [*text_nodes, *facts, *operands]
+            graph['projections']['T'] = [n['id'] for n in text_nodes]
+            node_sources.update({n['id']: _node_sources(n) for n in text_nodes if n.get('printed_extent')})
     for entry in sources:
         dispositions = {}
         for layer, bank in (("T", text_nodes), ("L", relations), ("B", facts)):
-            ids = [item["id"] for item in bank if any(_cover(entry, source) for source in node_sources[item["id"]])]
+            ids = [item["id"] for item in bank if any(_cover(entry, source) for source in node_sources[item["id"]])
+                   or layer == "T" and _text_contains_fragment(item, entry)]
             issues = [item for item in unresolved if layer in item["layers"] and _cover(entry, item["source"])]
             if issues:
                 disposition = {"status": "unresolved", "requirements": ids,
@@ -452,7 +478,7 @@ def compile_requirement_graph(expected: dict[str, Any], *, comparison_contract: 
     graph['comparison_contract'] = comparison_contract
     graph['comparison_contract_version'] = comparison_contract + '/1'
     if comparison_contract == 'document_ast':
-        from .document_ast_comparison import attach_document_ast, comparison_requirement_coverage
+        from .document_requirements import attach_document_ast, comparison_requirement_coverage
 
         attach_document_ast(graph, expected)
         graph['comparison_coverage'] = comparison_requirement_coverage(graph)
@@ -478,6 +504,13 @@ def evaluation_projection(graph: dict[str, Any], *, document_contract: bool = Tr
     result["required_matcher_features"] = copy.deepcopy(graph.get("required_matcher_features", []))
     result['comparison_contract_version'] = graph['comparison_contract_version']
     if document_contract and graph.get('comparison_contract') == 'document_ast':
+        from .printed_text import physical_text_atoms
+
+        if 'printed_text_requirements' in graph['comparison_coverage']:
+            result['text'] = physical_text_atoms(result['text'], graph['source_obligation_inventory']['sources'],
+                                                 result.get('text_projection', {}))
+            if [atom['id'] for atom in result['text']] != graph['comparison_coverage']['printed_text_requirements']:
+                raise ValueError('literal requirements differ from their selected original ranges')
         result['comparison_contract'] = 'document_ast'
         result['document_ast'] = copy.deepcopy(graph['document_ast'])
         result['source_form_units'] = copy.deepcopy(graph['source_form_units'])
@@ -590,11 +623,13 @@ def _semantic_token_matches(dimension, claimed, literal):
     if dimension == 'flow_direction':
         return {'流出': 'outflow', '流入': 'inflow'}.get(raw) == claimed
     if dimension == "change_direction":
-        return raw in {text[2:] for text, direction in _CHANGES.items() if direction == wanted}
+        return raw in {text[2:] for text, direction in _CHANGES.items() if direction == wanted} or (
+            raw == 'up' and wanted == 'increase' or raw == 'down' and wanted == 'decrease')
     if dimension == "aspect":
-        return raw in {"perfect": {"have", "has", "已", "已经", "已經", "了"}, "progressive": {"is", "are"}}.get(wanted, set())
+        return raw in {"perfect": {"have", "has", "已", "已经", "已經", "了"}, "progressive": {"is", "are"},
+                       "cessative": {"no longer"}}.get(wanted, set())
     if dimension in {"polarity", "modal_polarity"}:
-        return wanted == "negative" and raw in {"not", "never", "no", "cannot", "不", "不能", "不得"}
+        return wanted == "negative" and raw in {"not", "never", "no", "no longer", "cannot", "不", "不能", "不得"}
     if dimension in {"operator", "condition_operator", "exception_operator"}:
         return raw in {"if": {"如果", "若"}, "unless": {"除非"}, "only if": {"只有"},
                        "except": {"除外"}}.get(wanted, set())
@@ -717,6 +752,10 @@ def _validate_semantic_sources(graph, nodes):
             allowed = joins.get(node.get("operator"), set())
             if node.get('mode') == 'circumstance_operations' and node.get('operator') == 'and':
                 allowed |= {'；', ';'}
+            if node.get('mode') == 'contrast' and node.get('operator') == 'but':
+                if printed != ['but']:
+                    raise ValueError("contrast operator differs from its printed source")
+                allowed = {'but'}
             if (not printed or any(raw not in allowed | {",", "，", "、"} for raw in printed)
                     or node.get("operator") == "or" and not any(raw in allowed for raw in printed)):
                 raise ValueError("logical enumeration operator differs from its printed source")
@@ -870,7 +909,9 @@ def validate_requirement_graph(graph: dict[str, Any], *, expected: dict[str, Any
                 raise ValueError("interpreted source has no requirement")
             if not set(item["requirements"]) <= set(graph["projections"][layer]):
                 raise ValueError("source disposition references absent requirements")
-            if any(not any(_cover(by_source[row["source_id"]], origin) for origin in actual_sources[ident])
+            entry = by_source[row["source_id"]]
+            if any(not any(_cover(entry, origin) for origin in actual_sources[ident])
+                   and not (layer == "T" and _text_contains_fragment(nodes[ident], entry))
                    for ident in item["requirements"]):
                 raise ValueError("source disposition borrows an obligation from another actual source")
             issues = {issue["id"] for issue in graph["unresolved"] if layer in issue["layers"]
@@ -950,7 +991,7 @@ def validate_requirement_graph(graph: dict[str, Any], *, expected: dict[str, Any
 
     validate_source_obligations(graph, expected=expected)
     if graph.get('comparison_contract') == 'document_ast':
-        from .document_ast_comparison import validate_document_requirements
+        from .document_requirements import validate_document_requirements
 
         validate_document_requirements(graph)
     if expected is not None:
@@ -998,183 +1039,3 @@ def write_requirement_graph(graph: dict[str, Any], json_path: Path, xml_path: Pa
 
 
 _SAVED_REQUIREMENT_SOURCE_CACHE: dict[Path, Any] = {}
-
-
-def _compile_saved_requirement_view(job, *, cache=None):
-    """Compile one authorized source view; worker failures retain its identity."""
-    from .cli import code_identity
-    from .document_ast_comparison import document_order_requirements, navigation_order_requirements
-    from .expected_readback import read_expected
-
-    sample, expected_root, output, software_id = job
-    sample_id = sample["id"]
-    output = Path(output)
-    json_path, xml_path = output / "samples" / f"{sample_id}.json", output / "samples" / f"{sample_id}.xml"
-    before = code_identity()["software_id"]
-
-    def failed(error, reason):
-        return ({"sample_id": sample_id, "semantic_complete": False,
-            "graph_written": json_path.exists() and xml_path.exists(),
-            "error": {"type": type(error).__name__, "message": str(error)},
-            "software_id": before, "worker_software_unchanged": before == software_id == code_identity()["software_id"],
-            "disposition": "software_source_integrity_failure" if reason == "compiler_source_integrity_failure" else "software_compilation_failure"},
-            {reason: 1})
-
-    if before != software_id:
-        return failed(ValueError("worker software identity differs from the compilation freeze"), "compiler_software_identity_failure")
-    try:
-        expected = read_expected(sample, Path(expected_root), cache=_SAVED_REQUIREMENT_SOURCE_CACHE if cache is None else cache)
-        graph = compile_requirement_graph(expected, comparison_contract='document_ast')
-        validate_requirement_graph(graph, expected=expected)
-        write_requirement_graph(graph, json_path, xml_path)
-    except Exception as error:
-        reason = "compiler_source_integrity_failure" if isinstance(error, (ValueError, OSError)) else "compiler_software_failure"
-        return failed(error, reason)
-    after = code_identity()["software_id"]
-    if after != software_id:
-        return failed(ValueError("worker software identity changed while compiling a source view"), "compiler_software_identity_failure")
-    semantic = [issue for issue in graph["unresolved"] if not is_deferred_input_scope(sample_id, issue)]
-    scopes = [issue for issue in graph["unresolved"] if is_deferred_input_scope(sample_id, issue)]
-    return ({"sample_id": sample_id, "json": str(json_path.relative_to(output)),
-        "xml": str(xml_path.relative_to(output)), "semantic_complete": not semantic,
-        "software_id": before, "worker_software_unchanged": True,
-        "generated_view_sha256": hashlib.sha256(json_path.read_bytes()).hexdigest(),
-        "xml_projection_sha256": hashlib.sha256(xml_path.read_bytes()).hexdigest(),
-        "source_obligation_inventory_complete": graph["source_obligation_inventory"]["source_complete"],
-        "source_obligation_status": graph["source_obligation_coverage"]["status_counts"],
-        "inventory_validation": {"status": "passed" if graph["source_obligation_inventory"]["source_complete"] else "not_passed",
-                                 "scope": "source_integrity_not_semantic_oracle"},
-        "authorized_raw_source_status": graph["source_obligation_inventory"]["authorized_raw_inventory"]["status_counts"],
-        "unresolved_semantics": len(semantic), "input_scope_pending": len(scopes),
-        "comparison_contract": graph.get('comparison_contract'),
-        "comparison_contract_version": graph['comparison_contract_version'],
-        "comparison_coverage_sha256": hashlib.sha256(json.dumps(graph['comparison_coverage'], sort_keys=True,
-            ensure_ascii=False, separators=(',', ':')).encode()).hexdigest(),
-        "comparison_responsibility_complete": graph['comparison_coverage']['responsibility_complete'],
-        "comparison_blocking_obligations": sum(row['status'] == 'blocking' for row in graph['comparison_coverage']['obligations']),
-        "comparison_blocking_limitations": sum(row['status'] == 'blocking' for row in graph['comparison_coverage']['analysis_limitations']),
-        "language_analysis_only": sum(row['status'] == 'language_analysis_only' for row in graph['comparison_coverage']['analysis_limitations']),
-        "comparison_requirement_counts": {
-            'B': len(graph['comparison_coverage']['retained_semantic_requirements']['B']) + sum(
-                b['role'] != 'heading' for b in graph['source_form_requirements']),
-            'L': len(graph['comparison_coverage']['retained_semantic_requirements']['L']) +
-                 len(graph['source_form_requirements']) + len(document_order_requirements(graph)) + len(navigation_order_requirements(graph))},
-        "content_comparison_ready": graph.get('content_comparison_ready', False),
-        "document_ast_blocks": len(graph.get('document_ast', {}).get('children', [])),
-        "source_form_units": len(graph.get('source_form_units', [])),
-        "disposition": "interpreted" if not semantic else "unresolved",
-        "layers": {layer: len(graph["projections"][layer]) for layer in LAYERS}},
-        dict(Counter(issue["reason"] for issue in semantic)))
-
-
-def compile_saved_requirements(baseline: Path, output: Path, *, expected_root: Path | None = None, workers: int = 1) -> Path:
-    """Compile declared Lite scope only; never read any candidate or PDF."""
-    from .cli import ROOT, code_identity
-    from .packaging import read_json
-
-    if type(workers) is not int or not 1 <= workers <= 16:
-        raise ValueError("expected source compilation workers must be an integer from 1 to 16")
-    baseline, output = Path(baseline).resolve(), Path(output).resolve()
-    if not output.is_relative_to(baseline / "requirements"):
-        raise ValueError("requirement artifacts must stay in the saved run's local requirements directory")
-    if output.exists():
-        raise ValueError("requirement output already exists; do not overwrite an active or retained artifact")
-    session = read_json(baseline / "run.json")
-    manifest = read_json(Path(session["dataset"]) / "manifest.json")
-    quality = [case for case in session["cases"]
-               if case.get("phase") == "measured" and case.get("suite") == "quality800"]
-    declared = {case["sample_id"] for case in quality}
-    samples = {sample["id"]: sample for sample in manifest["samples"]}
-    lite = manifest.get("suites", {}).get("lite", list(samples))
-    occurrences = [(case.get("pipeline"), case["sample_id"]) for case in quality]
-    if (not declared or len(samples) != len(manifest["samples"])
-            or not isinstance(lite, list) or any(not isinstance(ident, str) for ident in lite)
-            or len(lite) != len(set(lite)) or declared != set(lite)
-            or not declared <= samples.keys() or len(occurrences) != len(set(occurrences))):
-        raise ValueError("saved quality scope must match the complete declared Lite selection without duplicate sample identities")
-    expected_root = Path(expected_root or ROOT / "pdf_sample/parsing/expected")
-    identity = code_identity()
-    output.mkdir(parents=True)
-    index: dict[str, Any] = {"purpose": "expected_output_requirements_not_corpus_review", "state": "compiling",
-        "software_id": identity["software_id"], "candidate_read": False, "pdf_or_image_read": False,
-        "canonical_expected_changed": False, "reference_is_an_editable_answer": False,
-        "records": [], "semantic_complete": False, "quality_scores_withheld": True,
-        "source_obligation_inventory_complete": False,
-        "inventory_validation": {"status": "not_passed", "scope": "source_integrity_not_semantic_oracle"}}
-    index["analysis_workers"] = workers
-    index['comparison_contract'] = 'document_ast'
-    index['comparison_contract_version'] = 'document_ast/1'
-    index["declared_view_count"] = len(declared)
-    jobs = [(samples[sample_id], expected_root, output, identity["software_id"]) for sample_id in sorted(declared)]
-    reasons = Counter()
-
-    def collect(results):
-        for record, unresolved in results:
-            index["records"].append(record)
-            reasons.update(unresolved)
-
-    if workers == 1:
-        cache = {}
-        collect(_compile_saved_requirement_view(job, cache=cache) for job in jobs)
-    else:
-        import multiprocessing
-        from concurrent.futures import ProcessPoolExecutor
-
-        # Only independent expected-text view compilation is parallelized.
-        # Candidate execution, replay, scoring and pipeline resources are untouched.
-        with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn")) as pool:
-            submitted = []
-            for job in jobs:
-                try:
-                    submitted.append((job, pool.submit(_compile_saved_requirement_view, job), None))
-                except Exception as error:
-                    submitted.append((job, None, error))
-            for job, future, error in submitted:
-                try:
-                    if error is not None:
-                        raise error
-                    collect([future.result()])
-                except Exception as error:
-                    # A failed process is a failed view, never an omitted
-                    # sample or a reason to shorten the declared denominator.
-                    index["records"].append({"sample_id": job[0]["id"], "semantic_complete": False,
-                        "graph_written": False, "software_id": identity["software_id"],
-                        "worker_software_unchanged": False,
-                        "error": {"type": type(error).__name__, "message": str(error)},
-                        "disposition": "software_compilation_failure"})
-                    reasons["compiler_worker_failure"] += 1
-    index["completed_view_count"] = len(index["records"])
-    index["software_unchanged"] = code_identity()["software_id"] == identity["software_id"]
-    if not index["software_unchanged"] or any(not row.get("worker_software_unchanged") for row in index["records"]):
-        reasons["compiler_software_identity_failure"] += 1
-    index["unresolved_reasons"] = dict(reasons)
-    index["semantic_complete"] = not reasons
-    index["source_obligation_inventory_complete"] = all(
-        row.get("source_obligation_inventory_complete") is True for row in index["records"])
-    index["inventory_validation"]["status"] = "passed" if index["source_obligation_inventory_complete"] else "not_passed"
-    index['comparison_responsibility_complete'] = all(row.get('comparison_responsibility_complete') is True for row in index['records'])
-    index['independent_acceptance'] = {'status': 'not_passed', 'reason': 'Compilation does not supply independent sample or capability acceptance.'}
-    index["state"] = ('structure_compiled_pending_independent_comparison_validation'
-        if index['source_obligation_inventory_complete'] and index['comparison_responsibility_complete']
-        and index['software_unchanged'] else 'structure_blocked')
-    index["validation"] = {"status": "not_passed", "reason": "Source integrity and compiled comparison coverage do not replace independent contract acceptance."}
-    path = output / "index.json"
-    path.write_text(json.dumps(index, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return path
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Compile the authorized expected-only requirement view, without scoring candidates.")
-    parser.add_argument("--baseline", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--workers", type=int, default=1, help="Expected-text analysis processes (1-16); pipeline resources are unchanged.")
-    args = parser.parse_args()
-    path = compile_saved_requirements(args.baseline, args.output, workers=args.workers)
-    index = json.loads(path.read_text())
-    print(json.dumps({"index": str(path), "state": index["state"], "semantic_complete": index["semantic_complete"],
-                      "unresolved_reasons": index["unresolved_reasons"]}, ensure_ascii=False))
-    return 0 if index['source_obligation_inventory_complete'] and index['comparison_responsibility_complete'] else 2
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

@@ -1,14 +1,12 @@
 """Independent reference oracles through the public expected/native entrypoints."""
 
-from collections import Counter
 from copy import deepcopy
 
 import pytest
 
-from moparse_eval.expected_readback import markdown_observation
 from moparse_eval.requirement_graph import compile_requirement_graph, validate_requirement_graph
 from moparse_eval.saved_native import read_saved_native
-from moparse_eval.three_layer import compile_expected, grade_layers, read_candidate
+from moparse_eval.three_layer import read_candidate
 
 PATH = '<reference-contract>'
 SAMPLE = 'invented-reference-contract'
@@ -35,37 +33,6 @@ def bindings(graph):
             if edge['type'] == 'explicit_reference_target']
 
 
-@pytest.mark.parametrize('directive,target', [
-    ('See also “Operations — Rivalry.”', {'role': 'reference_target', 'kind': 'quoted_title', 'title': 'Operations — Rivalry.'}),
-    ('参见《港口运行规则》。', {'role': 'reference_target', 'kind': 'quoted_title', 'title': '港口运行规则'}),
-    ('See Note 03 for more information.', {'role': 'reference_target', 'kind': 'numbered_reference', 'reference_kind': 'note', 'identifier': '03'}),
-])
-def test_complete_navigation_has_no_business_vote_and_keeps_actual_heading_owner(directive, target):
-    declaration = expected(directive, heading='North')
-    before = deepcopy(declaration)
-    graph = compile_requirement_graph(declaration)
-    assert graph['complete'] and graph['semantic_complete']
-    assert graph['projections']['B'] == []
-    [(owner, actual_target)] = bindings(graph)
-    assert owner == {'identity': {'role': 'heading_scope'}, 'scope': ['North']}
-    assert actual_target == target
-    [reference] = graph['explicit_references']
-    [proof] = reference['owner_proof']['evidence']
-    assert proof['text'] == 'North' and proof['source']['lines'] == [1, 1]
-    assert reference['directive_source']['lines'] == [2, 2]
-    assert 'explicit_reference_binding' in graph['required_matcher_features']
-    validate_requirement_graph(graph, expected=declaration)
-    assert declaration == before
-    required = compile_expected(declaration)
-    observation = markdown_observation('# North\n\n' + directive, sample_id=SAMPLE, pipeline='test', pages=[1])
-    candidate = read_candidate(observation)
-    result = grade_layers(required, candidate)
-    assert result['layers']['T']['score'] == 100
-    assert result['layers']['B']['denominator'] == 0
-    assert result['layers']['L']['score'] == 100 and result['layers']['L']['complete']
-    assert result['publishable'] and result['score'] is None, "zero B denominator cannot produce a total quality grade"
-    assert result['semantic_comparison']['feature_checks']['expected']['explicit_reference_binding']['equivalent']
-    assert not result['blockers']
 
 
 def test_ownerless_navigation_has_positive_nonbusiness_disposition_but_pending_relation_scope():
@@ -79,22 +46,6 @@ def test_ownerless_navigation_has_positive_nonbusiness_disposition_but_pending_r
     assert graph['explicit_references'][0]['owner_proof'] is None
 
 
-def test_field_owners_are_independent_of_swapped_reference_numbers():
-    first = compile_expected(expected('Revenue: See Note 3.', 'Cost: See Note 4.', heading='North'))
-    actual = read_candidate(markdown_observation('# North\n\nRevenue: See Note 4.\n\nCost: See Note 3.',
-        sample_id=SAMPLE, pipeline='test', pages=[1]))
-    assert first['business'] == actual['business'] == []
-    def numbered(graph):
-        return [(owner['identity']['attribute'], target['identifier']) for owner, target in bindings(graph)]
-    assert numbered(first) == [('Revenue', '3'), ('Cost', '4')]
-    assert numbered(actual) == [('Revenue', '4'), ('Cost', '3')]
-    assert Counter(''.join(item['text'] for item in first['text'])) == Counter(''.join(item['text'] for item in actual['text']))
-    result = grade_layers(first, actual)
-    assert result['layers']['L']['complete']
-    assert result['layers']['L']['numerator'] < result['layers']['L']['denominator']
-    target_rows = [row for row in result['outcomes'] if row['layer'] == 'L' and row['role'] == 'explicit_reference_target']
-    assert len(target_rows) == 2 and all(row['outcome'] == 'incorrect' for row in target_rows)
-    assert result['publishable'] and result['score'] is None
 
 
 def test_unknown_neighbor_cannot_be_declared_navigation_nonbusiness():

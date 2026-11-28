@@ -5,14 +5,14 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 
-from .measurement_evidence import read_measurement_label, read_measurement_literal, read_unit_token
-from .period_evidence import DATE_PATTERN, calendar_date
+from .measurement_evidence import _CURRENCY_TEXT, read_measurement_label, read_measurement_literal, read_unit_token
+from .period_evidence import calendar_date, full_period_column, period_column as _period
 
-_PERIOD = re.compile(rf"(?:{DATE_PATTERN}|(?:19|20)\d{{2}}(?:年(?:度|末|初)?)?)(?!\d)", re.I)
 _PAIR = re.compile(r"\s*([^;；:：\n]+?)\s*[:：]\s*(.+)", re.S)
 _BASIS = re.compile(r"年末|月均|年初|期末|期初|日均|季末|季均|期均")
 _OPERATOR = re.compile(r"(?:>=|<=|≥|≤|>|<|=)")
 _STATUS = re.compile(r"不[适適]用|N/?A|—|–|-", re.I)
+_COLUMN_CURRENCY = re.compile(rf'\s*[,，]\s*({_CURRENCY_TEXT})\s*列*\s*[:：]\s*', re.I)
 _UNIT_AXIS = re.compile(
     r"(?:(?:财务|財務|主要|金融|业务|業務)*)?(?:指标|指標|项目|項目)|(?:financial\s+)?(?:metrics?|items?|indicators?)",
     re.I,
@@ -31,16 +31,6 @@ def _token(text, origin, start, stop):
     }
 
 
-def _period(text):
-    match = _PERIOD.match(text)
-    if not match:
-        return None
-    name = match[0]
-    if re.fullmatch(DATE_PATTERN, name, re.I) and not calendar_date(name):
-        return None
-    return match
-
-
 def _field(label, value, *, explicit_cell=False):
     """A status is a printed value. An empty/unsupported operand has no numeric reading."""
     raw = value["text"]
@@ -50,7 +40,7 @@ def _field(label, value, *, explicit_cell=False):
     operand_source = {**value["source"], "text_span": [value_start + offset, value_end]}
     measured = read_measurement_literal(raw[offset:], operand_source)
     field = {"kind": "field", "label": label, "value": value}
-    header = read_measurement_label(label["text"], label["source"])
+    header = read_measurement_label(label["text"], label["source"], scalar_field=measured["matched"])
     if header["matched"]:
         field["printed_label"] = label
         field["label"] = {"text": header["label"], "source": header["sources"]["label"]}
@@ -91,16 +81,231 @@ def _named_field(part):
     return _field(_token(text, source, 0, cut), _token(text, source, cut, len(text)))
 
 
+def _weight_printed_fields(text, fields_and_ends):
+    from .three_layer import canonical
+
+    start = 0
+    for index, (field, end) in enumerate(fields_and_ends):
+        stop = len(text) if index == len(fields_and_ends) - 1 else end
+        field['source_weight'] = len(canonical(text[start:stop]))
+        start = stop
+
+
+def read_explicit_column_record(text, source):
+    """Read a named row with repeated 'date / field: value (unit: ...)' slots."""
+    if not re.search(r'[;；]', text) or not _UNIT_AXIS.match(text.strip()):
+        return None
+    pieces = [_token(text, source, *m.span()) for m in re.finditer(r'[^;；]+', text.rstrip().removesuffix('。'))]
+    if len(pieces) < 4 or len(pieces) != len(re.findall(r'[;；]', text)) + 1:
+        return None
+    row = _PAIR.fullmatch(pieces[0]['text'])
+    if not row or not _UNIT_AXIS.fullmatch(row[1].strip()):
+        return None
+    name = _token(pieces[0]['text'], pieces[0]['source'], *row.span(2))
+    row_path, offset = [], 0
+    for split in re.finditer(r'\s+/\s+', name['text']):
+        token = _token(name['text'], name['source'], offset, split.start())
+        end = len(token['text'].rstrip(':：'))
+        row_path.append(_token(token['text'], token['source'], 0, end))
+        offset = split.end()
+    label = _token(name['text'], name['source'], offset, len(name['text']))
+    row_path.append(label)
+    if any(not part['text'] or re.search(r'[:：]', part['text']) for part in row_path):
+        return None
+    if (not re.search(r' / |[（(](?:单位|單位|units?)\s*[:：]', text, re.I)
+            and not read_measurement_label(label['text'],label['source'])['matched']):
+        return None
+    children, periods, paths = [], {}, set()
+    weighted_fields = []
+    for part in pieces[1:]:
+        raw, origin = part['text'], part['source']
+        pair = _PAIR.fullmatch(raw)
+        if not pair:
+            return None
+        key = _token(raw, origin, *pair.span(1))
+        value = _token(raw, origin, *pair.span(2))
+        period = None
+        single = False
+        selector = re.fullmatch(r'(.+?)\s+/\s+([^/]+)', key['text'])
+        if selector:
+            period = _token(key['text'], key['source'], *selector.span(1))
+            if not full_period_column(period['text']):
+                return None
+            key = _token(key['text'], key['source'], *selector.span(2))
+        elif full_period_column(key['text']):
+            period, key, single = key, label, True
+        elif '/' in key['text'] or _period(key['text']):
+            return None
+        unit = re.fullmatch(r'(.+?)\s*([（(](?:单位|單位|units?)\s*[:：][^()（）]+[）)])', value['text'], re.I)
+        declaration = None
+        if unit:
+            suffix = _token(value['text'], value['source'], *unit.span(2))
+            declaration = read_record_unit_declaration(suffix['text'], suffix['source'])
+            if not declaration:
+                return None
+            value = _token(value['text'], value['source'], *unit.span(1))
+        field = _field(key, value)
+        if not field:
+            from .series_requirements import printed_comparison_basis
+
+            if (period or not printed_comparison_basis(key['text'], key['source'])
+                    or not re.fullmatch(r'[(]\d+(?:\.\d+)?[%‰][)]|（\d+(?:\.\d+)?[%‰]）', value['text'])):
+                return None
+            inner = _token(value['text'], value['source'], 1, len(value['text'])-1)
+            field = _field(key, inner)
+            if not field:
+                return None
+            field.update(value=value, accounting_sign_sources=[
+                _token(value['text'], value['source'], i,i+1)['source'] for i in (0,len(value['text'])-1)])
+        if single:
+            field['period_value'] = True
+        if declaration:
+            for role, token in declaration['roles'].items():
+                if role in field and field[role]['text'] != token['text']:
+                    return None
+                field[role] = token
+        path = (period['text'] if period else None, key['text'])
+        if path in paths:
+            return None
+        paths.add(path)
+        weighted_fields.append((field, origin['text_span'][1] - source.get('text_span', [0])[0]))
+        if not period:
+            children.append(field)
+            continue
+        if period['text'] not in periods:
+            node = {'kind': 'period', 'label': period, 'children': []}
+            periods[period['text']] = node
+            children.append(node)
+        field['period_source'] = period['source']
+        periods[period['text']]['children'].append(field)
+    if len(periods) < 2:
+        return None
+    if any(child.get('accounting_sign_sources') for child in children):
+        from app.utils.measurement import unit_kind
+
+        if any(unit_kind(f.get('unit', {}).get('text', '')) != 'money' for node in periods.values() for f in node['children']):
+            return None
+    _weight_printed_fields(text, weighted_fields)
+    return {'kind': 'record', 'row_path': row_path, 'children': children, 'source': source}
+
+
+def read_axis_record(text, source):
+    """Read a printed metric row with full period and category paths per cell."""
+    if len(re.findall(r'[;；]', text)) < 2 or not re.search(r'\s/\s', text):
+        return None
+    from .source_spans import identity_text
+
+    body = text.rstrip()
+    if body.endswith(('。', '.')):
+        body = body[:-1]
+    parts = re.split(r'[;；]', body)
+    if any(not part.strip() for part in parts):
+        return None
+    label = _token(body, source, 0, len(parts[0]))
+    if not any(c.isalpha() for c in label['text']) or re.search(r'[:：\n。！？!?]', label['text']):
+        return None
+    cursor = len(parts[0]) + 1
+    fields, paths = [], set()
+    for raw in parts[1:]:
+        part = _token(body, source, cursor, cursor + len(raw))
+        cursor += len(raw) + 1
+        pair = _PAIR.fullmatch(part['text'])
+        if not pair:
+            return None
+        key = _token(part['text'], part['source'], *pair.span(1))
+        value = _token(part['text'], part['source'], *pair.span(2))
+        # Compact rendering appends a unit to the last column-header token.
+        # Keep its cut separate from the category label this cell belongs to.
+        field = _field(label, value)
+        if not field:
+            return None
+        unit = re.fullmatch(r'(.+?)([$¥￥€£](?:[a-zA-Z]+|[’\x27]000)?)', key['text'])
+        if unit:
+            token = _token(key['text'], key['source'], *unit.span(2))
+            measure = read_unit_token(token['text'], token['source'])
+            if not measure['matched']:
+                return None
+            key = _token(key['text'], key['source'], *unit.span(1))
+            for role in ('unit', 'currency', 'currency_symbol'):
+                if measure[role]:
+                    if role in field and field[role]['text'] != measure[role]:
+                        return None
+                    field[role] = {'text': measure[role], 'source': measure['sources'][role]}
+        path, start = [], 0
+        for separator in re.finditer(r'\s+/\s+', key['text']):
+            path.append(_token(key['text'], key['source'], start, separator.start()))
+            start = separator.end()
+        path.append(_token(key['text'], key['source'], start, len(key['text'])))
+        if (len(path) < 2 or not full_period_column(path[0]['text'])
+                or any(not p['text'] or not any(c.isalpha() for c in p['text']) for p in path[1:])):
+            return None
+        identity = tuple(identity_text(p['text']) for p in path)
+        if identity in paths:
+            return None
+        paths.add(identity)
+        headers = [{'role': 'period' if i == 0 else 'column_group', **token} for i, token in enumerate(path)]
+        fields.append({**field, 'column_path': headers, 'column_label': key})
+    if not any(field.get('number') for field in fields):
+        return None
+    return {'kind': 'record', 'row_path': [label], 'fields': fields, 'source': source}
+
+
+def validate_axis_records(evidence):
+    """Check that flattened record bindings still read their own printed axes."""
+    from .source_spans import _identity
+
+    units = [u for u in evidence['syntax'] if u.get('printed_axis_record')]
+    facts, bindings = defaultdict(list), defaultdict(list)
+    for item in evidence['business']:
+        if item.get('printed_column_path'):
+            facts[_identity(item['source'])].append(item)
+    if not (units or facts):
+        return
+    for edge in evidence['relations']:
+        if edge['type'] == 'field_binding':
+            bindings[edge.get('fact_id')].append(edge)
+    for unit in units:
+        parsed = read_axis_record(unit['text'], unit['source'])
+        items = facts.pop(_identity(unit['source']), ())
+        if parsed is None or len(items) != len(parsed['fields']):
+            raise ValueError('printed axis record differs from its original cells')
+        for field, item in zip(parsed['fields'], items, strict=True):
+            column, headers = field['column_label'], field['column_path']
+            value = field.get('number') or field['value']
+            qualifier_sources = {key: field[key]['source'] for key in ('unit', 'currency') if field.get(key)}
+            links = bindings[item['id']]
+            if (item['attribute'] != field['label']['text'] or item['attribute_source'] != field['label']['source']
+                    or item['identity_facets'].get('list_parents') != [column['text']]
+                    or item['printed_column_path'] != column or item['header_evidence'] != headers
+                    or item['value'] != value['text'] or item['value_source'] != value['source']
+                    or any(item['qualifiers'].get(key) != field[key]['text']
+                           or item['qualifier_sources'].get(key) != source for key, source in qualifier_sources.items())
+                    or len(links) != 1 or links[0]['binding_evidence'].get('headers') != headers
+                    or links[0]['right']['identity_facets'].get('list_parents') != [column['text']]):
+                raise ValueError('printed axis field is detached from its own header or value')
+    if facts:
+        raise ValueError('printed column evidence has no original record')
+
+
 def read_list_record(text, source):
+    if explicit := read_explicit_column_record(text, source):
+        return explicit
     if not re.search(r"[;；]", text):
         return None
-    row = re.match(r"\s*([^:：;；\n]+?)\s*[:：]\s*", text)
+    row = re.match(r"\s*([^:：;；\n]+?)\s*[:：;；]\s*", text)
     if not row:
         return None
     label = _token(text, source, *row.span(1))
     cursor, end = row.end(), len(text.rstrip())
     if text[end - 1 : end] in {".", "。"}:
         end -= 1
+    named_metric = False
+    if _UNIT_AXIS.fullmatch(label['text']) and re.search(r'[:：]', row[0]):
+        metric = re.match(r'([^;；:：\n]+?)\s*[;；]\s*', text[cursor:end])
+        if metric and not _period(metric[1]):
+            label = _token(text, source, cursor + metric.start(1), cursor + metric.end(1))
+            cursor += metric.end()
+            named_metric = True
     children, dates, paths = [], set(), set()
     for part in re.finditer(r"[^;；]+", text[cursor:end]):
         piece = _token(text, source, cursor + part.start(), cursor + part.end())
@@ -121,34 +326,111 @@ def read_list_record(text, source):
         if sep := re.match(r"\s*[:：]\s*", content[begin:]):
             begin += sep.end()
         # An enumeration delimiter splits sibling fields only within this period.
-        members = []
-        for segment in re.finditer(r"[^、|]+", content[begin:]):
-            field = _named_field(
-                _token(content, origin, begin + segment.start(), begin + segment.end())
-            )
-            if not field or any(m["label"]["text"] == field["label"]["text"] for m in members):
-                return None
-            members.append(field)
+        scalar = _field(label, _token(content, origin, begin, len(content)))
+        members = [scalar] if scalar else []
+        if not scalar:
+            for segment in re.finditer(r"[^、|]+", content[begin:]):
+                field = _named_field(
+                    _token(content, origin, begin + segment.start(), begin + segment.end())
+                )
+                if not field or any(m["label"]["text"] == field["label"]["text"] for m in members):
+                    return None
+                members.append(field)
         if not members:
             return None
         children.append({"kind": "period", "label": marker, "children": members})
-    if not dates or not any(c["kind"] == "period" and len(c["children"]) >= 2 for c in children):
+    if not dates or (named_metric and len(dates) < 2):
         return None
-    from .three_layer import canonical
-
-    # Partition the original item's single content weight across its fields,
-    # including the printed label, date and delimiters once in source order.
     fields = [f for c in children for f in (c["children"] if c["kind"] == "period" else [c])]
-    start = 0
-    for index, field in enumerate(fields):
-        stop = (
-            len(text)
-            if index == len(fields) - 1
-            else field["value"]["source"]["text_span"][1] - source.get("text_span", [0])[0]
-        )
-        field["source_weight"] = len(canonical(text[start:stop]))
-        start = stop
-    return {"kind": "record", "row_path": [label], "children": children, "source": source}
+    _weight_printed_fields(text, [(f, f['value']['source']['text_span'][1] - source.get('text_span',[0])[0]) for f in fields])
+    first = fields[0]
+    metric = first['label'] if first.get('printed_label') == label else label
+    return {"kind": "record", "row_path": [metric], "children": children, "source": source}
+
+
+def read_scoped_year_fields(text, source):
+    """Read a flat list record with a printed scope and individually qualified years."""
+    if not re.match(r"\s*(?:范围|範圍|Scope)\s*[:：]", text, re.I):
+        return None
+    end = len(text.rstrip().removesuffix("。").removesuffix(".")) if text.rstrip().endswith(("。", ".")) else len(text)
+    pieces = [_token(text, source, m.start(), m.end()) for m in re.finditer(r"[^；;]+", text[:end])]
+    if len(pieces) < 4 or len(re.findall(r"[；;]", text[:end])) != len(pieces) - 1:
+        return None
+    declaration = re.fullmatch(r"(?:范围|範圍|Scope)\s*[:：]\s*(.+)", pieces[0]["text"], re.I)
+    metric = pieces[1]
+    row_path = []
+    previous = 0
+    for split in re.finditer(r'\s+/\s+', metric['text']):
+        row_path.append(_token(metric['text'], metric['source'], previous, split.start()))
+        previous = split.end()
+    row_path.append(_token(metric['text'], metric['source'], previous, len(metric['text'])))
+    if not declaration or any(not part["text"] or re.search(r"[:：].", part["text"]) for part in row_path):
+        return None
+    scope = _token(pieces[0]["text"], pieces[0]["source"], *declaration.span(1))
+    note, note_label, seen_note, fields, periods = None, None, False, [], set()
+    for part in pieces[2:]:
+        literal, origin = part["text"], part["source"]
+        marker = re.fullmatch(r"(附注|附註|Notes?)\s*[:：]\s*(.*)", literal, re.I)
+        if marker and not seen_note:
+            note_label = _token(literal, origin, *marker.span(1))
+            note = _token(literal, origin, *marker.span(2)) if marker[2] else None
+            seen_note = True
+            continue
+        field = re.fullmatch(r"(?P<period>[^:：]+?)\s*[:：]\s*(?P<value>.*?)"
+                             r"(?:\s*(?P<open>[（(])\s*(?:单位|單位|Units?)\s*[:：]\s*(?P<unit>.*?)\s*(?P<close>[)）]))?",
+                             literal, re.I)
+        if not field or not full_period_column(field["period"]) or field["period"] in periods:
+            return None
+        value = _token(literal, origin, *field.span("value"))
+        reading = read_measurement_literal(value["text"], value["source"])
+        if value["text"] and not reading["matched"]:
+            return None
+        measurement = reading if reading.get('unit') else None
+        if field["open"]:
+            if {"(": ")", "（": "）"}[field["open"]] != field["close"] or measurement:
+                return None
+            start, stop = field.span("unit")
+            if literal[start:stop].startswith(("(", "（")):
+                if {"(": ")", "（": "）"}[literal[start]] != literal[stop - 1]:
+                    return None
+                start, stop = start + 1, stop - 1
+            unit = _token(literal, origin, start, stop)
+            measurement = read_unit_token(unit["text"], unit["source"])
+            if not measurement["matched"]:
+                return None
+        periods.add(field["period"])
+        fields.append({"period": _token(literal, origin, *field.span("period")), "value": value, "measurement": measurement})
+    if len(fields) < 2:
+        return None
+    return {"scope": scope, "metric": row_path[-1], "groups": row_path[:-1],
+            "note": note, "note_label": note_label, "fields": fields}
+
+
+def _annual_grid(table, by_row, top, heads):
+    """One explicit column-header band with dated columns and a local metric."""
+    if (len(heads) < 2 or [h['col'] for h in heads] != list(range(len(heads)))
+            or any(h['row_span'] != 1 or h['col_span'] != 1 or not (
+                h['native_declarations'].get('native_header_tag') or h['native_declarations'].get('is_column_header'))
+                   for h in heads)):
+        return
+    dates = [h['text'].strip() for h in heads[1:]]
+    if len(set(dates)) != len(dates) or not all(full_period_column(d) for d in dates):
+        return
+    for row in sorted(r for r in by_row if r > top):
+        cells = sorted(by_row[row], key=lambda c: c['col'])
+        if (len(cells) != len(heads) or [c['col'] for c in cells] != list(range(len(heads)))
+                or any(c['row_span'] != 1 or c['col_span'] != 1 for c in cells)
+                or any(c['native_declarations'].get('native_header_tag') for c in cells[1:])):
+            break
+        label = _cell_label(cells[0])
+        if not label['text']:
+            continue
+        fields = [_field(label, _cell_label(cell), explicit_cell=True) for cell in cells[1:]]
+        if not any(f.get('number') or f.get('status') for f in fields):
+            break
+        yield cells[0]['index'], {'kind': 'record', 'source': cells[0]['source'], 'table_source': table,
+            'row_axis': _cell_label(heads[0]), 'row_path': [fields[0]['label']], 'children': [
+                {'kind': 'period', 'label': _cell_label(h), 'children': [f]} for h, f in zip(heads[1:], fields)]}
 
 
 def _grid_records(table, cells):
@@ -158,13 +440,19 @@ def _grid_records(table, cells):
         if not all(type(c.get(k)) is int for k in ("row", "col")):
             return
         by_row[c["row"]].append(c)
-    if len(by_row) < 3:
+    if len(by_row) < 2:
         return
     top = min(by_row)
     heads = sorted(by_row[top], key=lambda c: c["col"])
     if not heads or heads[0]["col"] != 0:
         return
     axis = heads[0]
+    yield from _grid_note_records(table, by_row, heads)
+    if axis['row_span'] == 1 and all(full_period_column(h['text'].strip()) for h in heads[1:]):
+        yield from _annual_grid(table, by_row, top, heads)
+        return
+    if len(by_row) < 3:
+        return
     corner = None
     if axis["row_span"] == 1 and not axis["text"].strip():
         below = [
@@ -281,6 +569,20 @@ def _grid_records(table, cells):
             )
         anchor = labels[-1]
         if anchor["row"] == row and anchor["row_span"] == 1:
+            split_parent = None
+            # Separate native row keys can contain opposite pieces of a book
+            # title. A following data row cannot complete the parent of this one.
+            if len(labels) > 1:
+                parent = labels[-2]
+                following = [c for c in label_cells if c['row'] == row+1 and c['col'] == parent['col']]
+                next_names = [c for c in label_cells if c['row'] == row+1 and c['col'] == anchor['col']]
+                if (parent['row'] == row and parent['row_span'] == 1 and parent['text'].count('《')>parent['text'].count('》')
+                        and len(following) == len(next_names) == 1 and following[0]['row_span'] == 1
+                        and following[0]['text'].count('》')>following[0]['text'].count('《')
+                        and next_names[0]['text'].strip() and next_names[0]['text'] != anchor['text']
+                        and any(c['col'] in columns and c['text'].strip() for c in by_row.get(row+1, []))):
+                    split_parent = {'first':_cell_label(parent), 'following':_cell_label(following[0]),
+                                    'following_row':_cell_label(next_names[0]), 'table':table}
             yield (
                 anchor["index"],
                 {
@@ -290,6 +592,7 @@ def _grid_records(table, cells):
                     "source": anchor["source"],
                     "table_source": table,
                     "row_axis": _cell_label(axis),
+                    **({"split_parent_cells":split_parent} if split_parent else {}),
                     **({"blank_corner": _cell_label(corner)} if corner else {}),
                 },
             )
@@ -297,6 +600,46 @@ def _grid_records(table, cells):
 
 def _cell_label(cell):
     return _token(cell["text"], cell["source"], 0, len(cell["text"]))
+
+
+def _note_record(label, field=None):
+    """A list can put a note inside the metric qualifier that a table prints separately."""
+    raw, origin = label['text'], label['source']
+    if field is None:
+        form = re.fullmatch(r'(?P<name>[^()（）:：；;。]+?)\s*[（(](?:(?P<basis>[^()（）,，；;。]+?)\s*[,，]\s*)?'
+                            r'(?P<label>附[注註]|Note)\s*(?P<id>\d+)[)）]', raw, re.I)
+        if not form or not (raw.endswith('）') if '（' in raw else raw.endswith(')')):
+            return None
+        field = {'kind': 'field', 'label': _token(raw, origin, *form.span('label')),
+                 'value': _token(raw, origin, *form.span('id')), 'note_identifier': True}
+    else:
+        form = re.fullmatch(r'(?P<name>[^()（）:：；;。]+?)(?:\s*[（(](?P<basis>[^()（）；;。]+?)[)）])?', raw)
+        if not form:
+            return None
+    path = [_token(raw, origin, *form.span(k)) for k in ('name', 'basis') if form[k]]
+    return {'kind': 'record', 'note_record': True, 'source': origin, 'row_path': path, 'children': [field]}
+
+
+def _grid_note_records(table, by_row, heads):
+    columns = sorted(heads, key=lambda c: c['col'])
+    if (len(columns) < 4 or [h['col'] for h in columns] != list(range(len(columns))) or
+            not re.fullmatch(r'附[注註]|Notes?', columns[1]['text'].strip(), re.I)
+            or not all(full_period_column(c['text'].strip()) for c in columns[2:])
+            or any(c['row_span'] != 1 or c['col_span'] != 1 for c in columns)):
+        return
+    for r in sorted(by_row)[1:]:
+        row = sorted(by_row[r], key=lambda c: c['col'])
+        if (len(row) != len(columns) or [c['col'] for c in row] != list(range(len(columns)))
+                or any(c['row_span'] != 1 or c['col_span'] != 1 for c in row)):
+            break
+        if not row[0]['text'].strip() or any(c['text'].strip() for c in row[2:]):
+            continue
+        note = _cell_label(row[1])
+        if not note['text'].isdigit():
+            continue
+        field = {'kind': 'field', 'label': _cell_label(columns[1]), 'value': note, 'note_identifier': True}
+        if record := _note_record(_cell_label(row[0]), field):
+            yield row[0]['index'], {**record, 'table_source': table, 'row_axis': _cell_label(columns[0])}
 
 
 def _dated_fields(block, text, facts, literals):
@@ -307,7 +650,7 @@ def _dated_fields(block, text, facts, literals):
     label_source = facts[0].get("attribute_source")
     if not label_source or not label_source.get("text_span"):
         return None
-    from .literal_readback import _identity
+    from .source_spans import _identity
 
     def printed(token):
         origin = token["source"]
@@ -381,7 +724,7 @@ def _dated_fields(block, text, facts, literals):
 
 
 def attach_records(blocks, units, facts):
-    from .literal_readback import _identity
+    from .source_spans import _identity
     from .native_grid_fields import table_source_owns
 
     tables = [b for b in blocks if b["role"] == "table"]
@@ -434,11 +777,49 @@ def attach_records(blocks, units, facts):
         path = [p["token"] for p in ancestors]
         scope = block["scope"]
         local = all(p["scope"] == scope for p in ancestors) and [p["text"] for p in path] == parents
-        row = read_list_record(unit["text"], block["content"]["source"]) if local else None
+        raw = unit['text']
+        row = _dated_fields(block, raw, dated.get(_identity(block["source"]), ()), literals) if local else None
         if local and not row:
-            row = _dated_fields(
-                block, unit["text"], dated.get(_identity(block["source"]), ()), literals
-            )
+            row = read_list_record(raw, block["content"]["source"])
+        if local and not row:
+            row = _note_record(_token(raw, block["content"]["source"], 0, len(raw)))
+        if local and not row and unit.get('printed_record_scope'):
+            record = read_scoped_year_fields(raw, block["content"]["source"])
+            if (record and record['scope']['text'] == unit['printed_record_scope']['title']['text'] and record['note']
+                    and all(not f['value']['text'] for f in record['fields'])):
+                field = {'kind': 'field', 'label': record['note_label'], 'value': record['note'], 'note_identifier': True}
+                row = _note_record(record['metric'], field)
+                if row:
+                    path, scope = record['groups'], [record['scope']['text']]
+        if local and not row and path:
+            period = _period(raw)
+            tail = raw[period.end():] if period else ''
+            column = _COLUMN_CURRENCY.match(tail)
+            declared = re.match(r'\s*[,，]\s*([^:：,，]+?)\s*[:：]\s*', tail)
+            origin = block['content']['source']
+            measure = None
+            if declared:
+                token = _token(raw, origin, period.end() + declared.start(1), period.end() + declared.end(1))
+                measure = read_unit_token(token['text'], token['source'])
+            separator = column or (declared if measure and measure['matched'] else None) or re.match(r'\s*[:：]\s*', tail)
+            if separator:
+                value = _token(raw, origin, period.end() + separator.end(), len(raw.rstrip('。')))
+                field = _field(path[-1], value)
+                if field and separator is declared:
+                    for role in ('unit', 'currency', 'currency_symbol'):
+                        if measure[role]:
+                            if role in field and field[role]['text'] != measure[role]:
+                                field = None
+                                break
+                            field[role] = {'text': measure[role], 'source': measure['sources'][role]}
+                if field:
+                    if column:
+                        field['column_currency'] = _token(raw, origin, period.end() + column.start(1),
+                                                          period.end() + column.end(1))
+                    row = {'kind': 'record', 'period_item': True, 'source': origin, 'row_path': [field['label']],
+                           'children': [{'kind': 'period', 'label': _token(raw, origin, *period.span()),
+                                         'children': [field]}]}
+                    path = path[:-1]
         if row:
             row["row_path"] = path + row["row_path"]
             row["scope"] = scope
@@ -458,7 +839,7 @@ def attach_records(blocks, units, facts):
                 for f in (c["children"] if c["kind"] == "period" else [c])
             ]
             if len(_paths(record)) != len(fields) or not any(
-                "number" in f or "status" in f for f in fields
+                "number" in f or "status" in f or f.get("note_identifier") for f in fields
             ):
                 continue
             record["scope"] = tables[n]["scope"]
@@ -466,10 +847,10 @@ def attach_records(blocks, units, facts):
     _attach_unit_declarations(blocks, units)
 
 
-def _unit_declaration(text, source):
+def read_record_unit_declaration(text, source):
     """Read a complete printed declaration, optionally followed by its explicit column list."""
     match = re.fullmatch(
-        r"\s*([（(])?\s*(?:金额单位|金額單位|单位|單位|Units?)\s*[:：]\s*"
+        r"\s*([（(])?\s*(?:金额单位|金額單位|货币单位|貨幣單位|单位|單位|Units?)\s*[:：]\s*"
         r"([^()（）.。;；:\n：]+?)\s*([）)])?\s*(?:[.。]\s*"
         r"(?:(?:各|每)(?:年|期)(?:分别|分別)?列(?:示|出)?([^。.;；]+)[。.]?)?)?\s*",
         text,
@@ -496,7 +877,7 @@ def _unit_declaration(text, source):
 
 
 def _attach_unit_declarations(blocks, units):
-    from .literal_readback import _identity
+    from .source_spans import _identity
 
     table_records = defaultdict(list)
     ancestors = set()
@@ -518,8 +899,18 @@ def _attach_unit_declarations(blocks, units):
     active, scope, schema, page = None, None, None, None
     for block, unit in zip(blocks, units, strict=True):
         role, source = block["role"], block["source"]
+        if header := unit.get('physical_header_unit'):
+            declaration = read_record_unit_declaration(header['text'], header['source'])
+            for record in table_records[_identity(source)]:
+                if declaration and not declaration['labels']:
+                    apply(record, declaration)
+            active = None
+            continue
+        if unit.get('bound_header_unit'):
+            active = None
+            continue
         declaration = (
-            _unit_declaration(unit["text"], block["content"]["source"])
+            read_record_unit_declaration(unit["text"], block["content"]["source"])
             if role in {"text", "item", "table_caption"} and block.get("content")
             else None
         )
@@ -573,7 +964,7 @@ def _attach_unit_declarations(blocks, units):
 
 
 def _paths(record):
-    from .ast_alignment import identity_text
+    from .source_spans import identity_text
 
     fields = {}
     for child in record["children"]:
@@ -589,303 +980,3 @@ def _paths(record):
                     )
                 ] = field
     return fields
-
-
-def resolved_matrix_issues(blocks, issues):
-    """A named row and its exact candidate header cells can resolve a legacy matrix issue."""
-    from .literal_readback import _identity
-
-    witnesses = defaultdict(list)
-    for block in blocks:
-        record = block.get("record", {})
-        if not record.get("table_source") or not record.get("row_axis"):
-            continue
-        bindings = [(t, [record["row_axis"]]) for t in record["row_path"]]
-        for child in record["children"]:
-            if child["kind"] == "field":
-                bindings.append((child["value"], [child["label"]]))
-            else:
-                bindings.extend(
-                    (f["value"], [child["label"], f["label"]]) for f in child["children"]
-                )
-        for token, headers in bindings:
-            cell = token["source"]
-            key = (_identity(cell), tuple(h["source"].get("cell") for h in headers))
-            witnesses[key].append(
-                {
-                    "table": record["table_source"],
-                    "row_path": record["row_path"],
-                    "headers": headers,
-                    "cell": cell,
-                }
-            )
-    result = []
-    for issue in issues:
-        sources = issue.get("affected_data_sources", [])
-        if (
-            issue.get("reason") != "matrix_record_identity_unavailable"
-            or issue.get("category") != "software_unsupported"
-            or issue.get("binding_scope", {}).get("observation")
-            != "record_identity_not_established"
-            or len(sources) != 1
-            or not issue.get("cell")
-            or sources[0].get("cell") != issue["cell"]
-            or not issue.get("header_ids")
-        ):
-            continue
-        proved = [
-            w
-            for w in witnesses.get((_identity(sources[0]), tuple(issue["header_ids"])), [])
-            if _identity(w["table"]) == _identity(issue["source"])
-        ]
-        if proved:
-            result.append({"issue": issue, "witnesses": proved})
-    return result
-
-
-def _field_equal(left, right):
-    from .ast_alignment import identity_text
-    from .quantity import normalize_quantity, unit_key
-
-    if not right:
-        return False
-    if "number" in right and any(left.get(k) and not right.get(k) for k in ("unit", "currency")):
-        return None
-    if right.get("reading") == "opaque":
-        return (
-            True
-            if identity_text(left["value"]["text"]) == identity_text(right["value"]["text"])
-            else None
-        )
-
-    def operand(field):
-        if "number" not in field:
-            return ("literal", identity_text(field["value"]["text"]))
-        operator = field.get("operator", {}).get("text")
-        operator = {"≤": "<=", "≥": ">="}.get(operator, operator)
-        symbol = field.get("currency_symbol", {}).get("text")
-        val = normalize_quantity(
-            {
-                "value": field["number"]["text"],
-                "unit": field.get("unit", {}).get("text"),
-                "currency": field.get("currency", {}).get("text"),
-            }
-        )
-        return (
-            ("quantity", operator, symbol, unit_key(val["unit"]), val["value"])
-            if val["matched"]
-            else ("literal", identity_text(field["value"]["text"]))
-        )
-
-    return operand(left) == operand(right)
-
-
-def record_matches(required_blocks, actual_blocks):
-    """Align complete records by printed path and scope, then inspect their field children."""
-    from .ast_alignment import identity_text
-    from .literal_readback import _identity
-
-    def path(record):
-        # A line wrap next to CJK book-title punctuation can be removed while
-        # preserving every printed character of the name.
-        return tuple(
-            identity_text(
-                re.sub(
-                    r"(?<=[\u3400-\u9fff《（(])\s*[\r\n]+\s*(?=[\u3400-\u9fff（()）》])",
-                    "",
-                    t["text"],
-                )
-            )
-            for t in record["row_path"]
-        )
-
-    def unfinished_parent(record):
-        return any(
-            token["text"].count(left) > token["text"].count(right)
-            for token in record["row_path"][:-1]
-            for left, right in (("《", "》"), ("（", "）"), ("(", ")"))
-        )
-
-    actual_by_label = defaultdict(list)
-    locations = defaultdict(list)
-    for i, block in enumerate(actual_blocks):
-        if (record := block.get("record")) and not record.get("comparison"):
-            actual_by_label[path(record)[-1]].append((i, record))
-        locations[_identity(block["source"])].append(i)
-    result = {}
-    for i, block in enumerate(required_blocks):
-        wanted = block.get("record")
-        if (
-            not wanted
-            or wanted.get("comparison")
-            or block.get("comparison_role") == "typed_order_anchor"
-            or block["content"]["source"] != wanted["source"]
-        ):
-            continue
-        candidates = actual_by_label.get(path(wanted)[-1], [])
-        if not candidates:
-            continue
-        expected_scope = [identity_text(s) for s in wanted["scope"]]
-        own_rows = [(a, r) for a, r in candidates if path(wanted) == path(r)]
-        same = [
-            (a, r) for a, r in own_rows if expected_scope == [identity_text(s) for s in r["scope"]]
-        ]
-        hit = {
-            "required": wanted,
-            "candidate_sources": [rec["source"] for _, rec in candidates],
-            "actual": None,
-            "spans": [],
-            "components": [],
-            "layout_correct": False,
-            "value_used_for_location": False,
-        }
-        result[i] = hit
-        local_only = False
-        compatible = []
-        if not same:
-            # Missing intermediate headings do not contradict a locally named
-            # record. They also cannot prove the full required scope.
-            for a, r in own_rows:
-                observed = [identity_text(s) for s in r["scope"]]
-                short, long = sorted((observed, expected_scope), key=len)
-                remaining = iter(long)
-                if (
-                    len(short) < len(long)
-                    and (not short or short[-1] == long[-1])
-                    and all(label in remaining for label in short)
-                ):
-                    compatible.append((a, r))
-            if len(compatible) == 1:
-                same = compatible
-                local_only = True
-        if len(same) != 1:
-            missing_context = any(
-                (wanted["scope"] and not r["scope"])
-                or len(path(r)) < len(path(wanted))
-                or unfinished_parent(r)
-                for _, r in candidates
-            )
-            hit["status"] = "unresolved" if same or missing_context or compatible else "conflict"
-            hit["reason"] = (
-                "record_path_ambiguous_or_unknown"
-                if hit["status"] == "unresolved"
-                else "record_parent_or_scope_conflict"
-            )
-            continue
-        anchor, found = same[0]
-        expected_fields, actual_fields = _paths(wanted), _paths(found)
-        # Each expected leaf needs its own witness. A separate printed column
-        # can still be studied as additional output; it does not refute this claim.
-        for key, expected in expected_fields.items():
-            actual = actual_fields.get(key)
-            equal = _field_equal(expected, actual)
-            hit["components"].append(
-                {
-                    "path": list(key),
-                    "expected": expected,
-                    "actual": actual,
-                    "credit": None if equal is None else int(equal),
-                    "status": "unresolved"
-                    if equal is None
-                    else "entailed"
-                    if equal
-                    else "conflict",
-                    "weight": expected.get("source_weight", 1),
-                    "value_used_for_location": False,
-                }
-            )
-        hit["extra_paths"] = [list(k) for k in actual_fields if k not in expected_fields]
-        if local_only:
-            hit.update(
-                status="unresolved",
-                reason="record_outer_scope_unproven",
-                observed_record=found,
-                expected_scope=wanted["scope"],
-                observed_scope=found["scope"],
-            )
-            # Preserve local child decisions for inspection without claiming
-            # the data occurrence in the unproved outer scope.
-            continue
-        hit["layout_correct"] = expected_fields.keys() <= actual_fields.keys()
-        credits = [c["credit"] for c in hit["components"]]
-        passed = hit["layout_correct"] and all(credits)
-        hit.update(
-            status="equivalent"
-            if passed
-            else "unresolved"
-            if None in credits and 0 not in credits
-            else "conflict",
-            reason="source_bound_record_fields",
-            actual=found,
-        )
-        for key in expected_fields:
-            if key not in actual_fields:
-                continue
-            origin = actual_fields[key]["value"]["source"]
-            ids = locations[_identity(origin)] if found.get("table_source") else [anchor]
-            if len(ids) != 1:
-                raise ValueError("record field has no unique original AST location")
-            hit["spans"].append(
-                {"actual_index": ids[0], "source": origin, "text_span": origin["text_span"]}
-            )
-        hit["spans"].sort(key=lambda s: (s["actual_index"], s["text_span"][0]))
-    # A list group can itself have a fixed text/layout owner. Its name may be
-    # printed once in a spanning source cell serving several proven rows.
-    parents = defaultdict(dict)
-
-    def location(token):
-        s = token["source"]
-        return (_identity(s), tuple(s["text_span"]))
-
-    for hit in result.values():
-        if hit["actual"]:
-            for own, found in zip(
-                hit["required"]["row_path"][:-1], hit["actual"]["row_path"][:-1], strict=True
-            ):
-                parents[location(own)][location(found)] = found
-    for i, block in enumerate(required_blocks):
-        if i in result or not block.get("content") or block["role"] not in {"item", "parent_label"}:
-            continue
-        source = block["content"]["source"]
-        options = parents.get((_identity(source), tuple(source["text_span"])), {})
-        if len(options) != 1:
-            continue
-        found = next(iter(options.values()))
-        ids = locations[_identity(found["source"])]
-        if len(ids) != 1:
-            continue
-        token = {"text": "".join(n["text"] for n in block["content"]["children"]), "source": source}
-        result[i] = {
-            "required": token,
-            "actual": found,
-            "candidate_sources": [found["source"]],
-            "spans": [
-                {
-                    "actual_index": ids[0],
-                    "source": found["source"],
-                    "text_span": found["source"]["text_span"],
-                }
-            ],
-            "components": [{"expected": token, "actual": found, "credit": 1}],
-            "layout_correct": True,
-            "reason": "source_bound_record_parent",
-            "status": "equivalent",
-            "value_used_for_location": False,
-        }
-    # Two original requirements cannot claim the same candidate data occurrence.
-    capacity = defaultdict(set)
-    for i, hit in result.items():
-        for s in hit["spans"]:
-            capacity[(_identity(s["source"]), tuple(s["text_span"]))].add(i)
-    for owners in capacity.values():
-        if len(owners) > 1:
-            for i in owners:
-                result[i].update(
-                    status="unresolved",
-                    reason="record_occurrence_capacity",
-                    actual=None,
-                    spans=[],
-                    components=[],
-                    layout_correct=False,
-                )
-    return result

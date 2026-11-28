@@ -11,28 +11,39 @@ import copy
 import re
 from typing import Any
 
+from app.utils.measurement import unit_kind
+
 from .measurement_evidence import read_measurement_label, read_measurement_literal, read_unit_token
-from .period_evidence import DATE_PATTERN, read_period_label
+from .period_evidence import DATE_PATTERN, date_interval, month_range, read_period_label
 from .quantity import normalize_unit
 
 _YEAR_TEXT = r"(?:19|20)\d{2}(?:年(?:度|末|初)?|(?!\d))"
 _YEAR = re.compile(_YEAR_TEXT)
-_PAIR = re.compile(r"^\s*([^:：;；\n]+?)\s*[:：]\s*(.*)$", re.S)
+_PAIR = re.compile(r"\s*([^:：;；\n]+?)\s*[:：]\s*(.*)", re.S)
 _CURRENCY_TEXT = r"人民币|人民幣|美元|港元|港币|港幣|欧元|歐元|日元|USD|RMB|CNY|HKD|EUR|JPY|[$€£¥]"
 _CURRENCY = re.compile(_CURRENCY_TEXT, re.I)
 _GROWTH = re.compile(r"本年比上年增[減减]|較上年同期增[減减]|较上年同期增[減减]|金[額额]同比[變变][動动]|同比[變变][動动]|增[減减](?:幅度)?|YoY(?:\s+change)?", re.I)
-_DELTA = re.compile(r'變化額|变化额|變動額|变动额')
+_DELTA = re.compile(r'(?:[變变]化|[變变][動动])(?:金?[額额])')
+_PAIRED_CHANGE = re.compile(r'(?P<basis>增加\s*/\s*[（(]?[減减]少[）)]?)'
+    r'(?P<amount>金[額额])\s*[:：]?\s*(?P<number>[^、;；]+)、\s*(?P<percent>百分比)\s*[:：]?\s*(?P<rate>[^、;；]+)')
+_COMPARISON_FIELD = re.compile(
+    r'(?:percentage\s+|percent\s+|absolute\s+)?(?:change|difference|variation)(?:\s*\(%\))?|'
+    r'(?:[变變][动動]|[变變]化|差[异異])(?:率|幅度)?', re.I)
 _CHANGE_DIRECTIONS = {"增长": "increase", "增長": "increase", "增加": "increase", "上升": "increase",
                       "下降": "decrease", "减少": "decrease", "減少": "decrease"}
 _RELATIVE_PERIOD = r"(?:本|上|前|去|[当當])(?:[报報]告)?(?:年度?|季度?|月|期)(?:年?[末初])?"
 _PRINTED_COMPARISON = re.compile(
     rf"(?P<basis>(?:{_RELATIVE_PERIOD})?(?:同比|[环環]比)|{_RELATIVE_PERIOD}(?:比|[较較]){_RELATIVE_PERIOD})"
-    r"(?:增[减減](?:幅度)?|[变變][动動](?:幅度)?|[变變]化(?:率)?|增[长長]率)")
+    r"(?:\s+|\\n)?(?:增[减減](?:幅度)?|[变變][动動](?:幅度)?|[变變]化(?:率)?|增[长長]率)")
+_DATED_CHANGE = re.compile(r'(?P<to>(?:19|20)\d{2}年)\s*(?:[較较]|比)\s*(?P<from>(?:19|20)\d{2}年)\s*'
+                           r'(?P<label>(?:同比)?(?:[變变][動动]|增[減减]|[變变]化)(?:率|幅度)?)')
 _DIRECTED_CHANGE = re.compile("|".join(_CHANGE_DIRECTIONS))
 _UNSIGNED_MAGNITUDE = re.compile(r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+")
-_CAUSE = re.compile(r"(?:报告期内变动的主要原因|報告期內變動的主要原因|变动原因|變動原因|主要原因|原因|Reason|Cause)", re.I)
+_CAUSE = re.compile(r"(?:(?:[报報]告期[内內])?[变變][动動](?:的?主要)?|主要)?原因|Reason|Cause", re.I)
 _BASIS = re.compile(r"(?:截至|於|于)[^。;；\n，,]{1,35}(?:止年度|止期间|止期間|年度)|(?:於|于)\d{1,2}月\d{1,2}日")
-_NONANNUAL = re.compile(r"[一二三四1234]季度|全年|(?:月均|年末)(?:余额|餘額|金[額额])|(?:Q[1-4]|Quarter\s+[1-4])", re.I)
+_NONANNUAL = re.compile(r"第?[一二三四1234]季度|全年|(?:月均|年末)(?:余额|餘額|金[額额])|(?:Q[1-4]|Quarter\s+[1-4])", re.I)
+_LOCAL_QUARTER = re.compile(r'(?:第?[一二三四1-4]季度|全年)(?=[：:\s(（+−–—0-9-])')
+_NARRATIVE_DATE = re.compile(r"\s*(?:(?:19|20)\d{2}年(?:0?[1-9]|1[0-2])月份?|全年|[上下]半年)[，,\s]*")
 _IDENTITY = re.compile(r"Name|Entity|Company|Subject|名称|名稱|姓名|主体|主體|公司名称|公司名稱|ID|Code|Ticker", re.I)
 _ORDINARY_FIELD = re.compile(
     r"Date(?:\s*Time)?|Time|Timestamp|(?:Issue|Start|End|Maturity|Effective|Settlement)\s+date|"
@@ -63,17 +74,37 @@ def is_ordinary_scalar_field(label: str, value: str) -> bool:
     This routing guard shares no field answer or expected context. A complete
     calendar-looking value stays intact even if the calendar date is invalid.
     """
-    return not re.search(r"[;；\n]", value) and bool(_ordinary_field(label) or _CALENDAR_VALUE.fullmatch(value.strip()))
+    if re.search(r"[;；\n]", value):
+        return False
+    if _ordinary_field(label) or _CALENDAR_VALUE.fullmatch(value.strip()) or date_interval(value):
+        return True
+    return _dated_running_prose(value)
+
+
+def _dated_running_prose(text):
+    from .lexical_content import describes_action
+
+    intro = _NARRATIVE_DATE.match(text)
+    if not intro:
+        return False
+    sentence = re.split(r'[。！？;；]', text[intro.end():], maxsplit=1)[0]
+    return (bool(re.match(r'[A-Za-z\u3400-\u9fff《“]', sentence)) and not re.search(r'[:：]', sentence)
+            and describes_action(sentence))
 
 
 def _period_position(text: str, source: dict[str, Any], start: int = 0) -> dict[str, Any] | None:
     """Read a printed selector, retaining its role rather than inventing dates."""
     fragment = text[start:]
-    if fragment.startswith(('於', '于')):
-        position = _period_position(text, source, start + 1)
+    basis = re.match(r'(於|于|as\s+(?:of|at)\b|at\b)\s*', fragment, re.I)
+    if basis:
+        position = _period_position(text, source, start + basis.end())
         if position and position['kind'] == 'calendar_day':
-            position['basis'] = {'text': fragment[0], 'source': _source(source, start, start + 1)}
+            position['basis'] = {'text': basis[1], 'source': _source(source, start, start + basis.end(1))}
             return position
+    months = month_range(text, start)
+    if months:
+        return {"kind": "month_range", "valid": True, "text": months[0], "end": months.end(),
+                "source": _source(source, start, months.end())}
     calendar = _CALENDAR_PREFIX.match(fragment)
     if calendar:
         end = start + calendar.end()
@@ -102,7 +133,11 @@ def _period_position(text: str, source: dict[str, Any], start: int = 0) -> dict[
         if "年" in year[0] and re.match(r"\d{1,2}月", text[end:]):
             return {"kind": "incomplete_calendar_selector", "valid": False, "text": fragment,
                     "end": len(text), "source": _source(source, start, len(text))}
-        return {"kind": "year", "valid": True, "text": year[0], "end": end, "source": _source(source, start, end)}
+        selector = {"kind": "year", "valid": True, "text": year[0], "end": end, "source": _source(source, start, end)}
+        column = re.match(r'金[額额](?=[\s:：]*(?:[+−(（-]?\d|[—–]))', text[end:])
+        if column and year[0].endswith('年'):
+            selector.update(end=end + column.end(), column_role={'text': column[0], 'source': _source(source, end, end + column.end())})
+        return selector
     return None
 
 
@@ -120,6 +155,8 @@ def _annual_scalar_start(text: str) -> bool:
     if not position["valid"]:
         return True
     remainder = text[position["end"]:]
+    if position.get('basis', {}).get('text', '').isascii() and position.get('basis') and not re.match(r'\s*[:：]', remainder):
+        return False
     if position["kind"] == "year" and "年" not in position["text"] and (not remainder or remainder[0] not in " \t:：，,"):
         return False
     payload = remainder.lstrip(" \t:：，,")
@@ -139,6 +176,16 @@ def _source(source: dict[str, Any], start: int, end: int) -> dict[str, Any]:
     span = source.get("text_span")
     offset = span[0] if isinstance(span, (tuple, list)) and len(span) == 2 and type(span[0]) is int else 0
     return {**copy.deepcopy(source), "text_span": [offset + start, offset + end]}
+
+
+def printed_comparison_basis(label, source):
+    """Read a relative comparison only when its complete printed column label matches."""
+    header = read_measurement_label(label, source)
+    text = header['label'] if header['matched'] else label.strip()
+    origin = header['sources']['label'] if header['matched'] else _source(source, label.index(text), label.index(text) + len(text))
+    match = _PRINTED_COMPARISON.fullmatch(text)
+    if match and not _GROWTH.fullmatch(text):
+        return {'text': match['basis'], 'source': _source(origin, *match.span('basis'))}
 
 
 def _trim(text: str, start: int, end: int) -> tuple[int, int]:
@@ -265,10 +312,48 @@ def _attribution_projection(result, text, source, binding):
                 "source": _source(original["source"], lo, hi), "reason": "explicit_attribution_parent_syntax"})
 
 
+_CAPTION_WITH_UNIT = re.compile(
+    r'(?P<title>[^:：。;；，,\n]+(?:項目|项目|數據|数据|情況|情况|金額|金额|[產产]量|表))'
+    r'(?P<separator>[，,。]\s*)?(?:(?P<basis>(?:[於于]|截至)\d{1,2}月\d{1,2}日(?:止年度)?)[，,]\s*)?(?P<markers>(?:(?:[货貨][币幣]|金[额額])?(?:單位|单位)\s*[:：]\s*){1,3})(?P<value>.+)')
+
+
+def following_table_declaration(text, source):
+    """A completed table introduction may share its paragraph with the next table's units."""
+    match = re.search(r'(?:列示如下|如下[表所示]*)[。.]\s*((?:(?:截至|[於于])\d{1,2}月\d{1,2}日'
+                      r'(?:止年度)?[，,]\s*)?(?:金[額额])?[單单]位[:：][^。；;]+[。.]?)$', text)
+    if not match:
+        return None
+    declaration = read_series_context(match[1], _source(source, *match.span(1)))
+    if declaration['text_projection_complete'] and not declaration['blockers'] and 'unit' in declaration['qualifiers']:
+        return declaration
+    return None
+
+
+def measure_cutoff_context(text, source):
+    """A printed measure, unit and cutoff immediately before repeated date columns."""
+    cutoff = re.fullmatch(r'([^，,。：:；;（）()]+)[（(]([^（）()]+)[）)][，,]\s*'
+                          r'((?:[於于]|截至|截止)(?:1[0-2]|0?[1-9])月(?:3[01]|[12]\d|0?[1-9])日)[。.]?', text)
+    if not cutoff:
+        return None
+    unit = read_unit_token(cutoff[2], _source(source, *cutoff.span(2)))
+    if not unit['matched']:
+        return None
+    result = _result()
+    result.update(matched=True, qualifiers={}, qualifier_sources={}, source=copy.deepcopy(source))
+    for role, number in [('table_caption', 1), ('unit', 2), ('period_basis', 3)]:
+        result['qualifiers'][role] = cutoff[number]
+        result['qualifier_sources'][role] = _source(source, *cutoff.span(number))
+        _atom(result, text, source, *cutoff.span(number), role)
+    if unit['currency']:
+        result['qualifiers']['currency'] = unit['currency']
+        result['qualifier_sources']['currency'] = unit['sources']['currency']
+    _project(result, text, source)
+    return result
+
+
 def read_series_context(text: str, source: dict[str, Any], *, scope: tuple[str, ...] | list[str] = ()) -> dict[str, Any]:
     """Read only explicit declaration clauses, with property-specific units."""
-    caption = re.fullmatch(r'(?P<title>.+(?:項目|项目|數據|数据|情況|情况|金額|金额|表))'
-                           r'(?P<markers>(?:(?:單位|单位)\s*[:：]\s*){1,3})(?P<value>.+)', text)
+    caption = _CAPTION_WITH_UNIT.fullmatch(text)
     if caption:
         from .cjk_circumstances import nominal
         from .narrative_requirements import _Reader, _Unknown
@@ -280,8 +365,8 @@ def read_series_context(text: str, source: dict[str, Any], *, scope: tuple[str, 
         except _Unknown:
             caption = None
         else:
-            markers = list(re.finditer(r'(?:單位|单位)\s*[:：]\s*', caption['markers']))
-            start = caption.start('markers') + markers[-1].start()
+            markers = list(re.finditer(r'(?P<key>(?:[货貨][币幣]|金[额額])?(?:單位|单位))\s*[:：]\s*', caption['markers']))
+            start = caption.start('basis') if caption['basis'] else caption.start('markers') + markers[-1].start()
             result = read_series_context(text[start:], _source(source, start, len(text)), scope=scope)
             for collection in ('text_atoms', 'controls', 'consumed_spans'):
                 for item in result[collection]:
@@ -289,9 +374,11 @@ def read_series_context(text: str, source: dict[str, Any], *, scope: tuple[str, 
             result['source'] = copy.deepcopy(source)
             result['caption'] = {'text': caption['title'], 'source': _source(source, *caption.span('title')), 'logic': phrase}
             _atom(result, text, source, *caption.span('title'), 'caption')
+            if caption['separator']:
+                _control(result, text, source, *caption.span('separator'), 'caption_unit_separator')
             for marker in markers:
                 a = caption.start('markers') + marker.start()
-                _atom(result, text, source, a, a + 2, 'label')
+                _atom(result, text, source, a, a + len(marker['key']), 'label')
             result['qualifiers']['table_caption'] = caption['title']
             result['qualifier_sources']['table_caption'] = _source(source, *caption.span('title'))
             _project(result, text, source)
@@ -300,10 +387,15 @@ def read_series_context(text: str, source: dict[str, Any], *, scope: tuple[str, 
     result.update(qualifiers={}, qualifier_sources={}, attribute_units={}, unit_exceptions=[],
                   comparison_periods={}, scope=list(scope), source=copy.deepcopy(source))
     marker = re.search(r"(?:单位|單位|Units?|币种|幣種|Currency|期间|期間|Period|本年|上年)\s*[:：]", text, re.I)
-    if not marker:
+    printed_year_end = re.fullmatch(r'截至(?:1[0-2]|0?[1-9])月(?:3[01]|[12]\d|0?[1-9])日止年度[。.]?', text.strip())
+    if not marker and not printed_year_end:
         return result
     result["matched"] = True
-    for start, end in _parts(text):
+    from .measurement_evidence import adjacent_currency_key
+
+    split = adjacent_currency_key(text)
+    segments = _parts(text) if split is None else [*_parts(text[:split]), *_parts(text, split)]
+    for start, end in segments:
         fragment = text[start:end]
         basis = _BASIS.match(fragment)
         if basis:
@@ -311,6 +403,13 @@ def read_series_context(text: str, source: dict[str, Any], *, scope: tuple[str, 
             result["qualifier_sources"]["period_basis"] = _source(source, start, start + basis.end())
             _atom(result, text, source, start, start + basis.end(), "period_basis")
             start += basis.end()
+            # A sign convention printed between the date and the unit has
+            # its own literal span and does not consume the following declaration.
+            sign = re.match(r'[（(][^0-9，,；;：:。()/（）]{1,12}[）)]\s*/\s*[^0-9，,；;：:。()/（）]{1,12}(?=[，,])', text[start:end])
+            if sign:
+                result['sign_convention'] = {'text': sign[0], 'source': _source(source, start, start + sign.end())}
+                _atom(result, text, source, start, start + sign.end(), 'display_sign')
+                start += sign.end()
             while start < end and text[start] in " ，,":
                 start += 1
             if start == end:
@@ -343,7 +442,9 @@ def read_series_context(text: str, source: dict[str, Any], *, scope: tuple[str, 
             _atom(result, text, source, start + pair.start(2), start + pair.end(2), "period")
             _control(result, text, source, start + pair.start(1), start + pair.start(2), "explicit_comparison_period_label")
             continue
-        declaration = re.fullmatch(r"(?P<label>.*?)(?:单位|單位|Units?)\s*[:：]\s*(?P<unit>[^()（）]+?)(?:[（(](?P<exception>[^()（）]+?)(?:另列)[)）])?", fragment, re.I)
+        declaration = re.fullmatch(r"(?P<label>.*?)(?:单位|單位|Units?)\s*[:：]\s*(?P<unit>[^()（）]+?)"
+                                   r"(?:[（(](?:(?P<exception>[^()（）]+?)(?:另列)|(?P<override>另[註注]者除外)|"
+                                   r"(?P<row>[^()（）:：]+?)(?:另[註注]|[:：]\s*(?P<alternate>[^()（）:：]+)))[)）])?", fragment, re.I)
         if declaration is None or not read_unit_token(declaration["unit"].strip())["matched"]:
             _block(result, "series_context_declaration_unsupported", text, source, start, end)
             continue
@@ -353,7 +454,7 @@ def read_series_context(text: str, source: dict[str, Any], *, scope: tuple[str, 
         unit_source = _source(source, unit_start, unit_end)
         _atom(result, text, source, unit_start, unit_end, "unit")
         _control(result, text, source, start, start + declaration.start("unit"), "explicit_unit_declaration_key")
-        if label in {"", "金额", "金額", "Amount"}:
+        if label in {"", "金额", "金額", "Amount"} or label in {"货币", "貨幣"} and unit_kind(unit) == "money":
             result["qualifiers"]["unit"] = unit
             result["qualifier_sources"]["unit"] = unit_source
             printed_unit = read_unit_token(unit, unit_source)
@@ -367,21 +468,67 @@ def read_series_context(text: str, source: dict[str, Any], *, scope: tuple[str, 
             result["unit_exceptions"].append({"attribute": declaration["exception"].strip(), "source": _source(source, exception_start, exception_end)})
             _atom(result, text, source, exception_start, exception_end, "unit_scope_exception")
             _control(result, text, source, exception_end, start + declaration.end() - 1, "explicit_unit_scope_exception_marker")
+        if declaration['override']:
+            a, b = start + declaration.start('override'), start + declaration.end('override')
+            _atom(result, text, source, a, b, 'unit_scope_exception')
+            result.setdefault('explicit_unit_overrides', []).append({'attribute': label, 'text': text[a:b], 'source': _source(source, a, b)})
+        if declaration['row']:
+            a, b = start + declaration.start('row'), start + declaration.end('row')
+            rule = {'row': text[a:b], 'row_source': _source(source, a, b)}
+            _atom(result, text, source, a, b, 'unit_scope_exception')
+            if declaration['alternate']:
+                lo, hi = start + declaration.start('alternate'), start + declaration.end('alternate')
+                alternate = read_unit_token(text[lo:hi], _source(source, lo, hi))
+                if not alternate['matched']:
+                    _block(result, 'series_context_declaration_unsupported', text, source, lo, hi)
+                    continue
+                rule.update(unit=alternate['unit'], source=alternate['sources']['unit'])
+                _atom(result, text, source, lo, hi, 'unit')
+            else:
+                _control(result, text, source, b, b + 2, 'explicit_local_unit_in_record')
+            result.setdefault('row_unit_overrides', {}).setdefault(label, []).append(rule)
     _project(result, text, source)
     return result
 
 
 def _read_scalar(text: str, source: dict[str, Any], start: int, end: int, result: dict[str, Any],
-                 q: dict[str, Any], sources: dict[str, Any]) -> tuple[str, dict[str, Any], dict[str, Any], dict[str, Any]] | None:
+                 q: dict[str, Any], sources: dict[str, Any], *, note_marks=None) -> tuple[str, dict[str, Any], dict[str, Any], dict[str, Any]] | None:
     start, end = _trim(text, start, end)
     payload = text[start:end]
     if "、" in payload or _NONANNUAL.match(payload):
         _block(result, "series_value_roles_unsupported", text, source, start, end)
         return None
     if re.search(r"約|约|[=×÷]|\bper\b", payload, re.I):
+        from .quantity import PHYSICAL_UNITS
+
+        relation = re.fullmatch(r'([^約约=×÷]+?)([約约=])([^約约=×÷]+)', payload)
+        if relation:
+            left_origin = _source(source, start, start + relation.end(1))
+            left = read_measurement_literal(relation[1], left_origin)
+            right_start = start + relation.start(3)
+            right = read_measurement_literal(relation[3], _source(source, right_start, end))
+            if left['unit'] in PHYSICAL_UNITS and right['unit'] in PHYSICAL_UNITS:
+                q, sources = dict(q), dict(sources)
+                for role in ('unit', 'currency'):
+                    q.pop(role, None)
+                    sources.pop(role, None)
+                for key, role in [('conversion_input', 'value'), ('conversion_input_unit', 'unit')]:
+                    q[key], sources[key] = left[role], left['sources'][role]
+                    a, b = left[role + '_span']
+                    _atom(result, text, source, start + a, start + b, role)
+                q['conversion_operator'] = relation[2]
+                sources['conversion_operator'] = _source(source, start + relation.start(2), right_start)
+                _atom(result, text, source, start + relation.start(2), right_start, 'operator')
+                return _read_scalar(text, source, right_start, end, result, q, sources)
         _block(result, "series_compound_measurement_unsupported", text, source, start, end)
         return None
     printed = read_measurement_literal(payload, _source(source, start, end))
+    annotated = None
+    if (note_marks and not printed['matched'] and (mark := re.fullmatch(r'(.+?[0-9]|[0-9])([⁰¹²³⁴⁵⁶⁷⁸⁹]+)', payload))
+            and mark[2].translate(str.maketrans('⁰¹²³⁴⁵⁶⁷⁸⁹', '0123456789')) in note_marks):
+        base = read_measurement_literal(mark[1], _source(source, start, start + mark.end(1)))
+        if base['matched']:
+            printed, annotated = base, mark
     if not printed["matched"] and payload.endswith("."):
         without_terminator = read_measurement_literal(payload[:-1], _source(source, start, end - 1))
         if without_terminator["matched"]:
@@ -398,6 +545,12 @@ def _read_scalar(text: str, source: dict[str, Any], start: int, end: int, result
         _block(result, "series_scalar_syntax_unsupported", text, source, start, end)
         return None
     q, sources = copy.deepcopy(q), copy.deepcopy(sources)
+    if annotated:
+        # A matching printed marker in the adjacent note list identifies
+        # this character separately from the digits of the measurement.
+        a, b = start + annotated.start(2), start + annotated.end(2)
+        q['printed_superscript'], sources['printed_superscript'] = annotated[2], _source(source, a, b)
+        _atom(result, text, source, a, b, 'printed_superscript')
     value_start, value_end = [start + a for a in printed["value_span"]]
     value_start, value_end = _trim(text, value_start, value_end)
     value = text[value_start:value_end]
@@ -430,6 +583,13 @@ def _read_growth_scalar(text: str, source: dict[str, Any], start: int, end: int,
     start, end = _trim(text, start, end)
     direction = _DIRECTED_CHANGE.match(text, start, end)
     if direction is None:
+        if text[start:end][:1] in {'(', '（'} and text[end - 1:end] == {'(': ')', '（': '）'}[text[start]]:
+            inner = read_measurement_literal(text[start + 1:end - 1])
+            if inner['matched'] and inner['unit'] in {'%', '‰'} and _UNSIGNED_MAGNITUDE.fullmatch(inner['value']):
+                parsed = _read_scalar(text, source, start + 1, end - 1, result, q, sources)
+                parsed[3].update(raw_source=_source(source, start, end), raw_value=text[start:end],
+                    accounting_sign_sources=[_source(source, start, start + 1), _source(source, end - 1, end)])
+                return parsed
         return _read_scalar(text, source, start, end, result, q, sources)
     magnitude_start = direction.end()
     while magnitude_start < end and text[magnitude_start].isspace():
@@ -468,7 +628,9 @@ def _closed_yoy_periods(facts, label, attribute):
     Mere neighboring years, a third position or a generic change label do not
     select a pair. No missing year or change amount is calculated.
     """
-    if not re.fullmatch(r"(?:金[額额])?同比[變变][動动]|YoY(?:\s+change)?", label, re.I):
+    comparison = _PRINTED_COMPARISON.fullmatch(label)
+    if (not re.fullmatch(r"(?:金[額额])?同比[變变][動动]|YoY(?:\s+change)?", label, re.I)
+            and not (comparison and comparison['basis'] in {'本年同比', '本年度同比'})):
         return {}
     if len(facts) != 2 or any(fact.get("attribute") != attribute for fact in facts):
         return {}
@@ -488,7 +650,7 @@ def _closed_yoy_periods(facts, label, attribute):
             for key, position in (("from_period", before), ("to_period", current))}
 
 
-def _closed_delta_periods(facts, attribute):
+def closed_date_change_periods(facts, attribute):
     from .period_evidence import calendar_date
 
     if len(facts) != 2 or any(f.get('attribute') != attribute for f in facts):
@@ -514,37 +676,57 @@ def _bind_printed_series_parent(result, text, source, parents, declarations, con
     Read the parent independently without its children or their answers. Its
     label supplies membership only, never a year, amount, currency or unit.
     """
-    cue = re.match(r"\s*(其中)[，,]\s*", text)
+    cue = re.match(r"\s*(其中)(?:[，,]|[:：](?=\s*[^:：；;]+[:：]))\s*", text)
     if (cue is None and not parents) or result["blockers"] or not result["facts"]:
         return
     def pending():
         if cue:
             _block(result, "series_membership_parent_unresolved", text, source, *cue.span(1), layers=["B", "L"])
 
-    if not parents or len(parents) != 1 or not declarations:
+    if not parents or len(parents) != len(declarations):
         pending()
         return
-    parent = declarations[-1]
-    if not isinstance(parent, dict) or parent.get("text") != parents[-1]:
-        pending()
-        return
-    origin = parent.get("source", {})
-    if (origin.get("path") != source.get("path") or not origin.get("lines") or not source.get("lines")
-            or origin["lines"][1] >= source["lines"][0]):
-        pending()
-        return
-    parsed = read_series_requirements(parent["text"], origin, context=context,
-        qualifiers=qualifiers, qualifier_sources=qualifier_sources, scope=scope)
-    annual = [fact for fact in parsed["facts"] if "period" in fact["qualifiers"]]
-    if not parsed["matched"] or parsed["blockers"] or not annual or len({fact["attribute"] for fact in annual}) != 1:
-        pending()
-        return
-    owner = annual[0]
+    next_line = (source.get("lines") or [0])[0]
+    periods = {f["qualifiers"]["period"] for f in result["facts"] if "period" in f["qualifiers"]}
+    rows = []
+    for depth in reversed(range(len(parents))):
+        name, declaration = parents[depth], declarations[depth]
+        if not isinstance(declaration, dict) or declaration.get("text") != name:
+            pending()
+            return
+        origin = declaration.get("source", {})
+        same_stream = (origin.get('path') == source.get('path') or origin.get('page') == source.get('page')
+                       and all(re.fullmatch(r'markdown:L\d+:\d+', s.get('path') or '') for s in (source, origin)))
+        if not same_stream or not origin.get("lines") or origin["lines"][1] >= next_line:
+            pending()
+            return
+        parsed = read_series_requirements(name, origin, context=context, qualifiers=qualifiers,
+                                          qualifier_sources=qualifier_sources, scope=scope, parents=parents[:depth],
+                                          parent_declarations=declarations[:depth])
+        annual = [f for f in parsed["facts"] if f["qualifiers"].get("period")]
+        if (rows and re.fullmatch(r'(?:加|[減减]|Add|Less)\s*[:：]', name, re.I)
+                and declaration.get('role') == 'list_parent'):
+            end = len(name.rstrip('：:').strip())
+            rows.append({'role': 'row_group', 'text': name[:end], 'source': _source(origin, 0, end)})
+            next_line = origin['lines'][0]
+            continue
+        if (not parsed["matched"] or parsed["blockers"] or not annual or len({f["attribute"] for f in annual}) != 1
+                or len(parents) > 1 and (len(periods) < 2 or {f["qualifiers"]["period"] for f in annual} != periods)):
+            pending()
+            return
+        rows.append({"role": "row_group", "text": annual[0]["attribute"], "source": copy.deepcopy(annual[0]["attribute_source"])})
+        next_line = origin["lines"][0]
+    rows.reverse()
+    owner = rows[-1]
+    path = [row["text"] for row in rows]
     old_label = result["facts"][0]["attribute"]
     prefix_end = cue.end() if cue else 0
     if cue and not old_label.startswith(text[:prefix_end]):
-        return
-    label = old_label[prefix_end:]
+        if not text.startswith(old_label, prefix_end):
+            return
+        label = old_label
+    else:
+        label = old_label[prefix_end:]
     for fact in result["facts"]:
         if fact["attribute"] == old_label:
             fact["attribute"] = label
@@ -552,20 +734,62 @@ def _bind_printed_series_parent(result, text, source, parents, declarations, con
             fact["source"]["attribute_source"] = copy.deepcopy(fact["attribute_source"])
         elif fact["subject"] == old_label:
             fact["subject"] = label
-        fact["identity_facets"]["group"] = owner["attribute"]
-        fact["row_evidence"] = [{"role": "row_group", "text": owner["attribute"], "source": copy.deepcopy(owner["attribute_source"])}]
-        fact["qualifiers"].update(parent_metric=owner["attribute"])
-        fact["qualifier_sources"].update(parent_metric=copy.deepcopy(owner["attribute_source"]))
+        fact["identity_facets"]["group"] = path.copy() if len(path) > 1 else path[0]
+        fact["row_evidence"] = copy.deepcopy(rows)
+        fact["qualifiers"].update(parent_metric=owner["text"])
+        fact["qualifier_sources"].update(parent_metric=copy.deepcopy(owner["source"]))
         if cue:
             fact["qualifiers"]["membership_operator"] = cue[1]
             fact["qualifier_sources"]["membership_operator"] = _source(source, *cue.span(1))
         fact["source"]["qualifier_sources"] = copy.deepcopy(fact["qualifier_sources"])
-    result["series_membership"] = {"parent": copy.deepcopy(parent), "metric": owner["attribute"],
-        "metric_source": copy.deepcopy(owner["attribute_source"]), "member": label,
+    result["series_membership"] = {"parent": copy.deepcopy(declarations[-1]), "ancestors": copy.deepcopy(declarations),
+        "metric": owner["text"], "metric_source": copy.deepcopy(owner["source"]), "member": label,
         **({"operator_source": _source(source, *cue.span(1))} if cue else {})}
 
 
-def read_series_requirements(text: str, source: dict[str, Any], *, context: dict[str, Any] | None = None,
+def repeated_change_columns(entries):
+    """Find peer rows which actually print the same two periods and change column."""
+    from .enumeration_context import same_printed_stream
+
+    previous = None
+    for kind, text, parents, band, source in entries:
+        prior, previous = previous, None
+        if kind not in {'item', 'list_item'} or not band or not re.search(r'[;；]\s*增[減减]', text):
+            continue
+        row = _PAIR.fullmatch(text)
+        if not row:
+            continue
+        parts = _parts(text, row.start(2))
+        if len(parts) not in {3, 4} or len(parts) == 4 and not (
+                (reason := _PAIR.fullmatch(text[parts[3][0]:parts[3][1]])) and _CAUSE.fullmatch(reason[1])):
+            continue
+        periods = []
+        for a, b in parts[:2]:
+            pos = _period_position(text[a:b], _source(source, a, b))
+            if not pos or pos['kind'] != 'year' or not pos['valid']:
+                break
+            raw = text[a + pos['end']:b].strip(' :：')
+            if raw not in {'-', '–', '—'} and not read_measurement_literal(raw)['matched']:
+                break
+            periods.append({'text': pos['text'], 'source': pos['source']})
+        a, b = parts[2]
+        label = re.fullmatch(r'(增[減减](?:幅度)?)[\s:：]*([\d.,%‰()（）−+—–-]+)', text[a:b])
+        if len(periods) != 2 or periods[0]['text'] == periods[1]['text'] or not label:
+            continue
+        lines = source.get('block_lines') or source.get('lines')
+        if not lines:
+            continue
+        own = {'metric': row[1], 'source': source, 'label': label[1], 'label_source': _source(source, a, a + label.end(1)),
+               'periods': periods}
+        axis = (list(band), list(parents), source.get('page'), label[1], [p['text'] for p in periods])
+        if (prior and prior[0] == axis and lines[0] == prior[1] + 1 and own['metric'] != prior[2]['metric']
+                and same_printed_stream(source, prior[2]['source'])):
+            yield source, prior[2]
+            yield prior[2]['source'], own
+        previous = (axis, lines[1], own)
+
+
+def read_series_requirements(text: str, source: dict[str, Any], *, context: dict[str, Any] | None = None, note_marks=None, peer_change=None,
                               subject: str = "", attribute: str | None = None,
                               subject_source: dict[str, Any] | None = None,
                               attribute_source: dict[str, Any] | None = None,
@@ -579,8 +803,22 @@ def read_series_requirements(text: str, source: dict[str, Any], *, context: dict
     record_subject = subject
     fact_facets = copy.deepcopy(identity_facets or {})
     result["scope"] = {"subject": subject, "attribute": attribute, "identity_facets": copy.deepcopy(identity_facets or {}), "scope": list(scope)}
-    pair = _PAIR.fullmatch(text.strip())
-    if (pair and _ordinary_field(pair[1])) or (attribute and _ordinary_field(attribute)):
+    pair = _PAIR.fullmatch(text)
+    signed = re.fullmatch(r'\s*([加減减]\s*[:：]\s*[^:：;；。\n]+?)\s*[:：]\s*(.+)', text, re.S)
+    if signed and _annual_scalar_start(signed[2].strip()):
+        pair = signed
+    introduction = re.match(r'\s*(?:其中|including)\s*[:：]\s*', text, re.I)
+    if introduction:
+        named = _PAIR.fullmatch(text, introduction.end())
+        if named and _annual_scalar_start(named[2].strip()):
+            pair = named
+            _atom(result, text, source, 0, introduction.end(), 'membership_operator')
+    # A qualified row label can contain its own colon before the explicit
+    # unit and the first period. Preserve the entire label and its offset.
+    nested = re.fullmatch(r'\s*([^:：;；\n]+[:：]\s*[^:：;；\n]+\s+/\s*[^/:：;；\n]+?)\s*[:：]\s*(.+)', text, re.S)
+    if nested and _annual_scalar_start(nested[2]) and read_unit_token(nested[1].rsplit('/', 1)[1].strip())['matched']:
+        pair = nested
+    if (pair and is_ordinary_scalar_field(pair[1], pair[2])) or (attribute and _ordinary_field(attribute)):
         return result
     body_start = 0
     main_attribute_source = copy.deepcopy(attribute_source)
@@ -589,7 +827,7 @@ def read_series_requirements(text: str, source: dict[str, Any], *, context: dict
             and (_annual_scalar_start(pair[2].strip()) or _NONANNUAL.match(pair[2].strip()))):
         attribute = pair[1].strip()
         # Locate the match in the unstripped original input for exact spans.
-        outer = _PAIR.fullmatch(text)
+        outer = pair
         body_start = outer.start(2)
         label = outer[1]
         declared = read_measurement_label(label, _source(source, outer.start(1), outer.end(1)))
@@ -616,6 +854,14 @@ def read_series_requirements(text: str, source: dict[str, Any], *, context: dict
             main_attribute_source = _source(source, outer.start(1), outer.end(1))
             _atom(result, text, source, outer.start(1), outer.end(1), "label")
     parts = _parts(text, body_start)
+    # Bare running prose and a standalone printed month have no value axis.
+    # Keep a malformed date followed by a value in the series validator.
+    if not attribute and not body_start and (
+            re.fullmatch(r'(?:19|20)\d{2}年(?:0?[1-9]|1[0-2])月[。.]?', text.strip())
+            or re.match(r'\s*(?:Q[1-4]|Quarter\s+[1-4])\s+[A-Za-z]{2}', text, re.I)):
+        return _result()
+    if not attribute and not body_start and _dated_running_prose(text):
+        return _result()
     if not parts or not (_annual_scalar_start(text[parts[0][0]:parts[0][1]]) or _NONANNUAL.match(text[parts[0][0]:parts[0][1]])):
         return _result()
     result["matched"] = True
@@ -656,12 +902,19 @@ def read_series_requirements(text: str, source: dict[str, Any], *, context: dict
                 fact_facets["record_subject"] = record_subject
                 attribution["record_evidence"] = {"record_subject": {"text": record_subject, "source": copy.deepcopy(subject_source)},
                                                   "recipient": copy.deepcopy(child)}
-    if (_NONANNUAL.match(text[parts[0][0]:parts[0][1]])
+    context = copy.deepcopy(context or {})
+    year = context.get('qualifiers', {}).get('period', '')
+    year_source = context.get('qualifier_sources', {}).get('period')
+    local_periods = [_LOCAL_QUARTER.match(text[a:b]) for a, b in parts]
+    named_quarters = {m[0] for m in local_periods if m and m[0].startswith('第')}
+    year_proved = bool(year_source and _YEAR.fullmatch(year))
+    quarters = all(local_periods) and (year_proved or len(named_quarters) >= 2)
+
+    if (not quarters and _NONANNUAL.match(text[parts[0][0]:parts[0][1]])
             and _period_position(text[parts[0][0]:parts[0][1]], {}) is None):
         _block(result, "series_nonannual_period_unsupported", text, source, body_start, len(text))
         _project(result, text, source)
         return result
-    context = copy.deepcopy(context or {})
     inherited = {**context.get("qualifiers", {}), **(qualifiers or {})}
     inherited_sources = {**context.get("qualifier_sources", {}), **(qualifier_sources or {})}
     if context.get("scope") and list(context["scope"]) != list(scope):
@@ -693,10 +946,30 @@ def read_series_requirements(text: str, source: dict[str, Any], *, context: dict
         _project(result, text, source)
         return result
     result["scope"]["attribute"] = attribute
+    paired_changes, expanded = {}, []
+    for start, end in parts:
+        change = _PAIRED_CHANGE.fullmatch(text[start:end])
+        if not change:
+            expanded.append((start, end))
+            continue
+        basis = {'text': change['basis'], 'source': _source(source, start, start + change.end('basis'))}
+        for pos, col, val in [('basis', 'amount', 'number'), ('percent', 'percent', 'rate')]:
+            lo, hi = start + change.start(pos), start + change.end(val)
+            expanded.append((lo, hi))
+            paired_changes[lo] = (basis, start + change.end(col), start + change.start(val), col)
+        _control(result, text, source, start + change.end('number'), start + change.start('percent'), 'printed_sibling_field_separator')
+    parts = expanded
     for start, end in parts:
         fragment = text[start:end]
-        position = _period_position(fragment, _source(source, start, end))
+        dated_change = _DATED_CHANGE.match(fragment)
+        position = None if dated_change else _period_position(fragment, _source(source, start, end))
         q, sources = copy.deepcopy(inherited), copy.deepcopy(inherited_sources)
+        if quarters:
+            quarter = _LOCAL_QUARTER.match(fragment)
+            position = {'kind': 'annual_total' if quarter[0] == '全年' else 'quarter', 'text': quarter[0],
+                        'valid': True, 'source': _source(source, start, start + quarter.end()), 'end': quarter.end()}
+            if year_proved:
+                q['reporting_year'], sources['reporting_year'] = year, copy.deepcopy(year_source)
         field_subject, field_attribute, role = subject, attribute, "identity" if _IDENTITY.fullmatch(attribute) else "metric"
         field_attribute_source = copy.deepcopy(main_attribute_source)
         if position:
@@ -709,7 +982,13 @@ def read_series_requirements(text: str, source: dict[str, Any], *, context: dict
             if position.get('basis'):
                 q['period_basis'] = position['basis']['text']
                 sources['period_basis'] = copy.deepcopy(position['basis']['source'])
-            _atom(result, text, source, start, start + position["end"], "period")
+            if column := position.get('column_role'):
+                q['column_role'], sources['column_role'] = column['text'], copy.deepcopy(column['source'])
+                split = start + position["end"] - len(column['text'])
+                _atom(result, text, source, start, split, "period")
+                _atom(result, text, source, split, start + position["end"], "label")
+            else:
+                _atom(result, text, source, start, start + position["end"], "period")
             value_start = start + position["end"]
             while value_start < end and text[value_start] in " :：，,":
                 value_start += 1
@@ -724,19 +1003,32 @@ def read_series_requirements(text: str, source: dict[str, Any], *, context: dict
                     "value_source": _source(source, value_start, value_end), "raw_source": _source(source, value_start, value_end),
                     "raw_value": text[value_start:value_end]}
             else:
-                parsed = _read_scalar(text, source, value_start, end, result, q, sources)
+                parsed = _read_scalar(text, source, value_start, end, result, q, sources, note_marks=note_marks)
         else:
             if attribution:
                 _block(result, "series_attribution_additional_field_unresolved", text, source, start, end,
                        layers=["B", "L"], attribution=copy.deepcopy(attribution))
                 continue
             extra = _PAIR.fullmatch(fragment)
-            growth = _GROWTH.match(fragment) or _DELTA.match(fragment)
-            if extra:
+            relative = _PRINTED_COMPARISON.match(fragment)
+            growth = relative or _GROWTH.match(fragment) or _DELTA.match(fragment) or _COMPARISON_FIELD.match(fragment)
+            empty_note = re.fullmatch(r'([說说]明|附[註注])\s*[:：]?\s*(原表留空|--|—|–)', fragment)
+            paired = paired_changes.get(start)
+            if paired:
+                change_basis, label_end, value_start, change_kind = paired
+                label_start, field_attribute = start, text[start:label_end]
+            elif dated_change:
+                field_attribute = dated_change['label']
+                label_start, label_end = start + dated_change.start('label'), start + dated_change.end()
+                value_start = label_end
+            elif extra:
                 field_attribute = extra[1].strip()
                 label_start = start + extra.start(1)
                 value_start = start + extra.start(2)
                 label_end = start + extra.end(1)
+            elif empty_note and len(result['facts']) >= 2:
+                field_attribute, label_start, label_end = empty_note[1], start, start + empty_note.end(1)
+                value_start = start + empty_note.start(2)
             elif growth:
                 field_attribute = growth[0]
                 label_start = start + growth.start()
@@ -759,41 +1051,109 @@ def read_series_requirements(text: str, source: dict[str, Any], *, context: dict
             named_unit = context.get("attribute_units", {}).get(field_attribute)
             if named_unit:
                 q["unit"], sources["unit"] = named_unit["unit"], copy.deepcopy(named_unit["source"])
-            if _DELTA.fullmatch(field_attribute):
+            if paired:
+                q['comparison_basis'], sources['comparison_basis'] = change_basis['text'], change_basis['source']
+                if change_kind == 'amount':
+                    for key in ('unit', 'currency'):
+                        if key in inherited:
+                            q[key], sources[key] = inherited[key], inherited_sources[key]
+                else:
+                    named_unit = context.get('attribute_units', {}).get(change_basis['text'] + field_attribute)
+                    q['unit'] = named_unit['unit'] if named_unit else field_attribute
+                    sources['unit'] = named_unit['source'] if named_unit else field_attribute_source
+                parsed = _read_scalar(text, source, value_start, end, result, q, sources)
+            elif dated_change:
+                while value_start < end and text[value_start] in ' :：':
+                    value_start += 1
+                parsed = _read_growth_scalar(text, source, value_start, end, result, q, sources)
+                if parsed:
+                    for group, key in (('from', 'from_period'), ('to', 'to_period')):
+                        parsed[1][key] = dated_change[group]
+                        parsed[2][key] = _source(source, start + dated_change.start(group), start + dated_change.end(group))
+            elif _DELTA.fullmatch(field_attribute):
                 for key in ('unit', 'currency'):
                     if key in inherited:
                         q[key], sources[key] = inherited[key], copy.deepcopy(inherited_sources[key])
                 q.pop('period_basis', None)
                 sources.pop('period_basis', None)
                 parsed = _read_scalar(text, source, value_start, end, result, q, sources)
-                comparison = _closed_delta_periods(result['facts'], attribute)
+                comparison = closed_date_change_periods(result['facts'], attribute)
                 if comparison and parsed:
                     for key, compared_position in comparison.items():
                         parsed[1][key], parsed[2][key] = compared_position['value'], copy.deepcopy(compared_position['source'])
                 elif parsed:
                     _block(result, 'series_difference_periods_unresolved', text, source, start, end, layers=['B', 'L'])
-            elif _CAUSE.fullmatch(field_attribute):
+            elif _CAUSE.fullmatch(field_attribute) or empty_note:
                 role = "description"
                 value_start, value_end = _trim(text, value_start, end)
                 _atom(result, text, source, value_start, value_end, "value")
                 parsed = text[value_start:value_end], q, sources, {
                     "value_source": _source(source, value_start, value_end), "raw_source": _source(source, value_start, value_end),
                     "raw_value": text[value_start:value_end]}
+            elif relative and relative[0] == field_attribute and not _GROWTH.fullmatch(field_attribute):
+                # A printed relative comparison is a field in its own right.
+                # Its row and wording support it even in a table with three
+                # years and no mapping to absolute comparison dates.
+                parsed = _read_growth_scalar(text, source, value_start, end, result, q, sources)
+                if parsed:
+                    parsed[1]['comparison_basis'] = relative['basis']
+                    parsed[2]['comparison_basis'] = _source(source, start + relative.start('basis'), start + relative.end('basis'))
             elif _GROWTH.fullmatch(field_attribute):
                 parsed = _read_growth_scalar(text, source, value_start, end, result, q, sources)
                 comparison = context.get("comparison_periods", {}) or _closed_yoy_periods(result["facts"], field_attribute, attribute)
+                local_periods = [(f['qualifiers'].get('period'), f['qualifier_sources'].get('period'))
+                                 for f in result['facts'] if f['attribute'] == attribute]
+                peer_columns = (peer_change and field_attribute == peer_change['label'] and len(local_periods) == 2
+                                and [v for v, _ in local_periods] == [p['text'] for p in peer_change['periods']])
                 if {"from_period", "to_period"} <= comparison.keys():
                     if parsed:
                         for key in ("from_period", "to_period"):
                             parsed[1][key], parsed[2][key] = comparison[key]["value"], copy.deepcopy(comparison[key]["source"])
+                elif peer_columns and parsed:
+                    for ordinal, (period_text, period_source) in enumerate(local_periods, 1):
+                        key = f'comparison_column_{ordinal}'
+                        parsed[1][key], parsed[2][key] = period_text, copy.deepcopy(period_source)
                 else:
                     if parsed and field_attribute.startswith(("本年比上年", "較上年同期", "较上年同期")):
                         basis = re.match(r"本年比上年|較上年同期|较上年同期", field_attribute)
                         parsed[1]["comparison_basis"] = basis[0]
                         parsed[2]["comparison_basis"] = _source(source, label_start + basis.start(), label_start + basis.end())
-                    result["blockers"].append({"reason": "series_comparison_periods_unresolved", "source": _source(source, start, end), "layers": ["B"]})
-                    result["pending_requirements"].append({"role": "comparison_period_binding", "attribute": field_attribute,
-                                                           "text": fragment, "source": _source(source, start, end)})
+                    # With three or more dated fields and an explicit relative
+                    # basis, the comparison is a separate named column. Its
+                    # relative wording survives without picking two calendar years.
+                    multi_period_basis = (parsed and parsed[1].get('comparison_basis') and
+                        len({p['text'] for a, _ in parts if (p := _period_position(text, source, a)) and p['valid']}) >= 3)
+                    if not multi_period_basis:
+                        result["blockers"].append({"reason": "series_comparison_periods_unresolved", "source": _source(source, start, end), "layers": ["B"]})
+                        result["pending_requirements"].append({"role": "comparison_period_binding", "attribute": field_attribute,
+                                                               "text": fragment, "source": _source(source, start, end)})
+            elif (_COMPARISON_FIELD.fullmatch(field_attribute) and not result['blockers']
+                  and len({f.get('qualifiers', {}).get('period') for f in result['facts']
+                           if f.get('role_basis', {}).get('period_selector')}) >= 2):
+                # A separately labelled comparison carries its own printed amount.
+                # No baseline, direction or comparison dates are implied by position.
+                condition = re.fullmatch(r'(.+?)\s+(if\s+[^;；.。]+)[.。]?\s*', text[value_start:end], re.I)
+                scalar_end = value_start + condition.end(1) if condition else end
+                scalar_start, scalar_end = _trim(text, value_start, scalar_end)
+                if text[scalar_end - 1:scalar_end] in {'.', '。'}:
+                    scalar_end -= 1
+                raw = text[scalar_start:scalar_end]
+                enclosed = ((raw[:1], raw[-1:]) in {('(', ')'), ('（', '）')}
+                            and all(normalize_unit(f['qualifiers'].get('unit'))['dimension'] == 'money'
+                                    for f in result['facts']))
+                inner = read_measurement_literal(raw[1:-1]) if enclosed else {}
+                signed = bool(inner.get('unit') and _UNSIGNED_MAGNITUDE.fullmatch(inner['value']))
+                bounds = (scalar_start + 1, scalar_end - 1) if signed else (scalar_start, scalar_end)
+                parsed = _read_scalar(text, source, *bounds, result, q, sources)
+                if parsed and signed:
+                    parsed[3].update(raw_source=_source(source, scalar_start, scalar_end), raw_value=raw,
+                                     accounting_sign_sources=[_source(source, scalar_start, scalar_start + 1),
+                                                              _source(source, scalar_end - 1, scalar_end)])
+                if parsed and condition:
+                    a, b = value_start + condition.start(2), value_start + condition.end(2)
+                    parsed[1]['condition'] = text[a:b]
+                    parsed[2]['condition'] = _source(source, a, b)
+                    _atom(result, text, source, a, b, 'condition')
             else:
                 _block(result, "series_independent_field_role_unsupported", text, source, start, end)
                 continue
@@ -805,9 +1165,24 @@ def read_series_requirements(text: str, source: dict[str, Any], *, context: dict
                 "source": {**scalar["raw_source"], "qualifier_sources": copy.deepcopy(sources), **field_sources},
                 "raw_value": scalar["raw_value"], "value_source": scalar["value_source"],
                 "qualifier_sources": copy.deepcopy(sources), **field_sources})
+            if 'accounting_sign_sources' in scalar:
+                result['facts'][-1]['accounting_sign_sources'] = scalar['accounting_sign_sources']
+            if peer_change and 'comparison_column_1' in q:
+                result['facts'][-1]['role_basis'] = {'peer_change_columns': copy.deepcopy(peer_change)}
+                result['facts'][-1]['subject_source'] = copy.deepcopy(main_attribute_source)
             if position:
                 result["facts"][-1]["role_basis"] = {"period_selector": {key: copy.deepcopy(position[key])
                     for key in ("kind", "text", "source")}}
+            elif (paired or relative or _COMPARISON_FIELD.fullmatch(field_attribute)) and main_attribute_source is not None:
+                result['facts'][-1]['subject_source'] = copy.deepcopy(main_attribute_source)
+                if relative and parsed[1].get('comparison_basis') and not _GROWTH.fullmatch(field_attribute):
+                    result['facts'][-1].update(series_field_source=_source(source, start, end),
+                                                series_record_source=_source(source, 0, len(text)))
+            if note_marks and (mark := q.get('printed_superscript')):
+                number = mark.translate(str.maketrans('⁰¹²³⁴⁵⁶⁷⁸⁹', '0123456789'))
+                result['facts'][-1].setdefault('role_basis', {})['note_reference'] = {
+                    'mark': mark, 'source': copy.deepcopy(sources['printed_superscript']),
+                    'note': copy.deepcopy(note_marks[number])}
             if attribution:
                 fact = result["facts"][-1]
                 fact["subject_source"] = copy.deepcopy(attribution["child"]["source"])
@@ -815,6 +1190,16 @@ def read_series_requirements(text: str, source: dict[str, Any], *, context: dict
                     "parent": copy.deepcopy(attribution["parent"]), "child": copy.deepcopy(attribution["child"])}
                 if attribution.get("record_evidence"):
                     fact["record_evidence"] = copy.deepcopy(attribution["record_evidence"])
+    # Additional relative fields follow existing annual votes. Their spans
+    # and text projection still preserve the exact physical field order.
+    result['facts'].sort(key=lambda field: 'series_field_source' in field)
+    dated = [field for field in result['facts'] if field.get('role_basis', {}).get('period_selector')]
+    for field in result['facts']:
+        if 'series_field_source' in field and not result['blockers']:
+            for key, pos in _closed_yoy_periods(dated, field['attribute'], attribute).items():
+                field['qualifiers'][key] = pos['value']
+                field['qualifier_sources'][key] = copy.deepcopy(pos['source'])
+                field['source']['qualifier_sources'][key] = copy.deepcopy(pos['source'])
     _bind_printed_series_parent(result, text, source, parents, parent_declarations, context, qualifiers, qualifier_sources, scope)
     _project(result, text, source)
     if attribution:
@@ -829,7 +1214,7 @@ def residual_measurement(text, source, dated):
     part of the record must be accounted for before its content owner can be
     compared as a scalar. Dates of comparison are never inferred here.
     """
-    if not dated or not all(f.get('role_basis', {}).get('period_selector') and
+    if not dated or not all(isinstance(f.get('role_basis'), dict) and f['role_basis'].get('period_selector') and
                             f.get('attribute_source') == dated[0].get('attribute_source') for f in dated):
         return None
     series = read_series_requirements(text, source)

@@ -97,11 +97,18 @@ def scan_quoted_nominals(text, source):
     result = {'matched': False, 'complete': True, 'scopes': [], 'errors': [], 'syntax_text': text}
     opening = None
     syntax = list(text)
+    # In a parenthesized unit such as (’000 shares) the apostrophe abbreviates
+    # thousands. An actual paired quotation around digits stays in the scanner.
+    thousands_marks = {m.start(1) for m in re.finditer(
+        r"[(（]\s*(['’])000\s+[A-Za-z][\w -]*[)）]", text)}
     for index, character in enumerate(text):
-        if character not in _PAIRS and character not in _CLOSING:
+        if index in thousands_marks or character not in _PAIRS and character not in _CLOSING:
             continue
         # Actual possessive/contraction apostrophes are not quote delimiters.
         if character in {"'", '’'} and index and index + 1 < len(text) and text[index - 1].isalnum() and text[index + 1].isalnum():
+            continue
+        if (opening is None and character in {"'", '’'} and re.search(r"\b[A-Za-z][\w-]*s$", text[:index], re.I)
+                and re.match(r'\s+[A-Za-z][\w-]*\b', text[index + 1:])):
             continue
         result['matched'] = True
         if opening is None:

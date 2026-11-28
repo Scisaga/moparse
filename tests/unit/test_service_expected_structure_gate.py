@@ -134,45 +134,6 @@ def test_host_rechecks_current_authorized_expected_before_any_candidate_containe
     assert not (tmp_path / 'warmup-command.json').exists()
 
 
-@pytest.mark.parametrize('entrypoint', ['host', 'compiler'])
-@pytest.mark.parametrize('mutation', ['narrowed_quality', 'duplicate_samples', 'duplicate_lite', 'duplicate_quality'])
-def test_original_manifest_scope_cannot_shrink_or_duplicate_before_any_expected_source_read(
-        tmp_path, monkeypatch, entrypoint, mutation):
-    from moparse_eval.requirement_graph import compile_saved_requirements
-
-    baseline, dataset = tmp_path / 'original-native', tmp_path / 'original-package'
-    session = {'dataset': str(dataset), 'cases': [
-        {'pipeline': 'P01', 'sample_id': ident, 'suite': 'quality800', 'phase': 'measured'} for ident in ['A', 'B']]}
-    manifest = {'samples': [{'id': 'A'}, {'id': 'B'}], 'suites': {'lite': ['A', 'B']}}
-    scope = {'A', 'B'}
-    if mutation == 'narrowed_quality':
-        session['cases'].pop()
-        scope = {'A'}
-    elif mutation == 'duplicate_samples':
-        manifest['samples'].append({'id': 'A'})
-    elif mutation == 'duplicate_lite':
-        manifest['suites']['lite'].append('A')
-    else:
-        session['cases'].append(deepcopy(session['cases'][0]))
-
-    def controlled_json(path):
-        return session if path == baseline / 'run.json' else manifest
-
-    def forbidden(*_args, **_kwargs):
-        pytest.fail('invalid authorization must fail before source reads, snapshots or execution')
-
-    monkeypatch.setattr('moparse_eval.service_evaluation.read_json', controlled_json)
-    monkeypatch.setattr('moparse_eval.packaging.read_json', controlled_json)
-    monkeypatch.setattr('moparse_eval.service_evaluation.read_expected', forbidden)
-    monkeypatch.setattr('moparse_eval.expected_readback.read_expected', forbidden)
-    monkeypatch.setattr('moparse_eval.cli.code_identity', forbidden)
-    output = baseline / 'requirements' / 'new-view'
-    with pytest.raises(ValueError, match='complete declared Lite'):
-        if entrypoint == 'host':
-            _authorized_expected(baseline, scope)
-        else:
-            compile_saved_requirements(baseline, output, expected_root=tmp_path / 'expected')
-    assert not output.exists()
 
 
 @pytest.mark.parametrize('explicit_suite', [False, True])

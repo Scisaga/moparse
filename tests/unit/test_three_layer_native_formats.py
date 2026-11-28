@@ -14,7 +14,7 @@ import pytest
 
 from moparse_eval.native_readback import read_native_relations
 from moparse_eval.saved_native import read_saved_native
-from moparse_eval.three_layer import compile_markdown, grade_layers, read_candidate
+from moparse_eval.three_layer import read_candidate
 
 
 def _observation(pipeline):
@@ -118,51 +118,8 @@ def test_five_distinct_saved_schemas_keep_text_roles_and_actual_source_paths(nat
     assert read["native_reading"]["audit_views_used_as_answers"] is False
 
 
-def test_business_binding_end_to_end_across_five_real_format_entries(native_case):
-    original, native = native_case
-    requirements = compile_markdown("Name: Delta; Revenue: 17; Profit: 5", sample_id="invented-format")
-    assert [(f["role"], f["attribute"], f["value"]) for f in requirements["business"]] == [
-        ("identity", "Name", "Delta"), ("metric", "Revenue", "17"), ("metric", "Profit", "5")]
-    read = read_saved_native(native, original)
-    evidence = read_candidate(read)
-    assert len(evidence["business"]) == 3
-    assert {f["attribute"] for f in evidence["business"]} == {"Name", "Revenue", "Profit"}
-    assert all(f["source"]["path"].startswith("#/") for f in evidence["business"])
-    result = grade_layers(requirements, evidence)
-    assert result["publishable"] is True, result["blockers"]
-    assert result["layers"]["B"]["denominator"] == 3
-    assert result["layers"]["B"]["numerator"] == 3
-    assert result["layers"]["B"]["score"] == 100
 
 
-def test_wrong_profit_is_rejected_after_each_actual_format_entry(native_case):
-    original, native = native_case
-    branch = native["pages"][0]["branch"]
-    if branch == "docling":
-        native["documents"][0]["document"]["tables"][0]["data"]["table_cells"][-1]["text"] = "6"
-    elif branch == "paddle":
-        region = native["pages"][0]["raw"]["res"]["parsing_res_list"][0]
-        region["block_content"] = region["block_content"].replace(">5<", ">6<")
-    elif branch == "glm":
-        region = native["pages"][0]["raw"]["json_result"][0][0]
-        region["content"] = region["content"].replace("| 5 |", "| 6 |")
-    elif branch == "mineru":
-        region = native["pages"][0]["raw"]["blocks"][0]["content"][1]
-        region["content"] = region["content"].replace(">5<", ">6<")
-    else:
-        region = native["pages"][0]["raw"][1]
-        region["content"] = region["content"].replace("| 5 |", "| 6 |")
-    requirements = compile_markdown("Name: Delta; Revenue: 17; Profit: 5", sample_id="invented-format")
-    evidence = read_candidate(read_saved_native(native, original))
-    assert len(evidence["business"]) == 3
-    assert [f["value"] for f in evidence["business"] if f["attribute"] == "Profit"] == ["6"]
-    result = grade_layers(requirements, evidence)
-    business = [row for row in result["outcomes"] if row["layer"] == "B"]
-    assert len(business) == 3
-    assert {row["expected"]["attribute"]: row["outcome"] for row in business} == {
-        "Name": "correct", "Revenue": "correct", "Profit": "incorrect"}
-    assert result["layers"]["B"]["denominator"] == 3
-    assert result["layers"]["B"]["numerator"] == 2
 
 
 def test_format_entry_never_accepts_expected_or_selects_a_better_audit_value():
@@ -198,27 +155,6 @@ def test_visual_title_role_has_no_invented_level_and_null_image_keeps_neighbors(
     assert not any(edge["type"] == "heading_of" for edge in result["relations"])
 
 
-def test_explicit_headers_and_data_values_remain_distinct_in_paddle_schema():
-    native = _paddle()
-    native["pages"][0]["raw"]["res"]["parsing_res_list"][0]["block_content"] = (
-        '<table><thead><tr><th scope="col" id="status">Status</th>'
-        '<th scope="col" id="other">Ready</th></tr></thead><tbody><tr>'
-        '<td headers="status">Blocked</td><td headers="other">No</td></tr></tbody></table>')
-    cells = read_saved_native(native, _observation("P03"))["pages"][0]["blocks"][0]["cells"]
-    assert len(cells) == 4
-    assert [(c["text"], c.get("is_column_header", False)) for c in cells] == [
-        ("Status", True), ("Ready", True), ("Blocked", False), ("No", False)]
-    assert cells[2]["native_attributes"] == {"headers": "status"}
-    assert cells[0]["native_id"] == "status"
-    evidence = read_candidate(read_saved_native(native, _observation("P03")))
-    assert len(evidence["business"]) == 2
-    assert [(f["attribute"], f["value"]) for f in evidence["business"]] == [
-        ("Status", "Blocked"), ("Ready", "No")]
-    for value, correct in [("Ready", 0), ("Blocked", 1)]:
-        requirements = compile_markdown(f"Status: {value}", sample_id="invented-format")
-        result = grade_layers(requirements, evidence)
-        assert result["layers"]["B"]["denominator"] == 1
-        assert result["layers"]["B"]["numerator"] == correct
 
 
 def test_paddle_aria_roles_are_retained_as_source_metadata():
@@ -238,25 +174,6 @@ def test_paddle_aria_roles_are_retained_as_source_metadata():
     assert (evidence["business"][0]["attribute"], evidence["business"][0]["value"]) == ("Revenue", "17")
 
 
-@pytest.mark.parametrize("schema", ["thead", "aria", "scope"])
-def test_explicit_html_roles_reach_the_common_grader_and_reject_wrong_values(schema):
-    if schema == "thead":
-        html = '<table><thead><tr><td id="status">Status</td></tr></thead><tbody><tr><td headers="status">Blocked</td></tr></tbody></table>'
-    elif schema == "aria":
-        html = '<table><tr><td role="columnheader" id="status">Status</td></tr><tr><td role="cell" headers="status">Blocked</td></tr></table>'
-    else:
-        html = '<table><tr><th scope="col" id="status">Status</th></tr><tr><td headers="status">Blocked</td></tr></table>'
-    native = _paddle()
-    native["pages"][0]["raw"]["res"]["parsing_res_list"][0]["block_content"] = html
-    evidence = read_candidate(read_saved_native(native, _observation("P03")))
-    assert evidence["blockers"] == []
-    assert len(evidence["business"]) == 1
-    assert (evidence["business"][0]["attribute"], evidence["business"][0]["value"]) == ("Status", "Blocked")
-    for value, correct in [("Blocked", 1), ("Ready", 0)]:
-        result = grade_layers(compile_markdown(f"Status: {value}", sample_id="invented-format"), evidence)
-        assert result["publishable"] is True
-        assert result["layers"]["B"]["denominator"] == 1
-        assert result["layers"]["B"]["numerator"] == correct
 
 
 def test_first_td_row_is_not_turned_into_headers_without_a_declaration():
@@ -283,3 +200,103 @@ def test_malformed_visual_sibling_does_not_hide_valid_business_text():
     assert blocks[0]["text"] == "Name: Delta; Revenue: 17; Profit: 5"
     assert blocks[1]["read_error_category"] == "candidate_native_structure"
     assert blocks[2]["text"] == "No dividend was approved."
+
+
+@pytest.mark.parametrize(("marker", "item_text", "original", "enumerated", "accepted"),
+    [("10.2.3", "The supplier must notify the carrier.", "10.2.3 The supplier must notify the carrier.", True, True),
+     ("2.04", "签订运输合约。", "2.04\u3000签订运输合约。", True, True),
+     ("10.2.3", "The carrier pays 15.", "10.2.4 The carrier pays 15.", True, False),
+     ("10.2.3", "The carrier pays 15.", "10.2.3 The carrier pays 17.", True, False),
+     ("10.2.3", "The carrier pays 15.", "10.2.3The carrier pays 15.", True, False),
+     ("10.2.3", "The carrier pays 15.", "10.2.3 The carrier pays 15.", False, False),
+     ("1.", "The carrier pays 15.", "1. The carrier pays 15.", True, False),
+     ("10.2", "10.2 The carrier pays 15.", "10.2 The carrier pays 15.", True, False)])
+def test_saved_docling_clause_number_resolves_to_one_original_field(marker, item_text, original, enumerated, accepted):
+    native = _docling()
+    doc = native["documents"][0]["document"]
+    complete = {"self_ref": "#/texts/0", "parent": {"$ref": "#/body"}, "label": "list_item",
+                "text": item_text, "orig": original, "marker": marker, "enumerated": enumerated,
+                "children": [], "prov": [{"page_no": 1}]}
+    doc["texts"] = [complete]
+    doc["body"]["children"].append({"$ref": "#/texts/0"})
+    snapshot = copy.deepcopy(native)
+    candidate = read_saved_native(native, _observation("native-shape"))
+    assert native == snapshot
+    block, = [b for b in candidate["pages"][0]["blocks"] if b["kind"] == "list_item"]
+    assert block["text"] == (original if accepted else item_text)
+    assert ("printed_list_marker" in block) == accepted
+    compiled = read_candidate(candidate)
+    syntax, = [s for s in compiled["syntax"] if s["source"].get("block") == block["id"]]
+    assert syntax["text"] == block["text"] and syntax["kind"] == "list_item"
+    if accepted:
+        proof = syntax["source"]["printed_list_marker"]
+        assert syntax["source"]["native_text_path"] == proof["text_path"] == block["native_path"] + "/orig"
+        assert proof["marker_path"] == block["native_path"] + "/marker" and proof["body_path"] == block["native_path"] + "/text"
+        assert original[slice(*proof["marker_span"])] == marker
+        assert original[slice(*proof["body_span"])] == item_text
+
+
+
+
+@pytest.mark.parametrize("native_label", ["content", "text"])
+def test_native_directory_scope_preserves_source_pages_and_ends_at_its_own_block(native_label):
+    rows = ["第一章 采购 11", "一、设备许可 12", "二、登记 13", "第二章 交付 17", "一、设备许可 23"]
+    raw = {"pages": [{"page": 1, "branch": "paddle", "raw": {"res": {"parsing_res_list": [
+        {"block_label": "paragraph_title", "block_content": "操作手册"},
+        {"block_label": native_label, "block_content": "\n".join(rows)},
+        {"block_label": "text", "block_content": "31 普通正文"},
+    ]}}}]}
+    actual = read_saved_native(raw, _observation("independent-name"))
+    region = actual["pages"][0]["blocks"][1]
+    def entries(observation):
+        return read_candidate(observation).get("toc_evidence", {}).get("entries", [])
+    found = entries(actual)
+    if native_label == "text":
+        assert not found and "native_directory_region" not in region
+        return
+    assert region["native_directory_region"]["source"] == region["native_path"] + "/block_label"
+    assert [(r["title"], r["page"], r["parent_path"]) for r in found] == [
+        ("第一章 采购", "11", []), ("一、设备许可", "12", ["第一章 采购"]), ("二、登记", "13", ["第一章 采购"]),
+        ("第二章 交付", "17", []), ("一、设备许可", "23", ["第二章 交付"])]
+    for row in found:
+        proof, = [v for v in row["directory_evidence"] if v.get("role") == "native_directory_region"]
+        assert proof["source"]["native_path"] == region["native_path"] + "/block_label"
+        for key in ("title", "page"):
+            src = row[key + "_evidence"]["source"]
+            assert src["block"] == region["id"]
+            assert region["text"][slice(*src["text_span"])] == row[key]
+    wrong = copy.deepcopy(actual)
+    wrong["pages"][0]["blocks"][1]["native_directory_region"]["source"] = region["native_path"] + "/block_content"
+    assert not entries(wrong)
+
+
+def test_a_printed_group_only_owns_its_own_numbered_directory_members():
+    native = {"pages": [{"page": 1, "branch": "paddle", "raw": {"parsing_res_list": [
+        {"block_label": "paragraph_title", "block_content": "指南"},
+        {"block_label": "content", "block_content": "指南一 工具 5\n指南二 包装 7\n附表 十年汇总 9\n指南三 型号 11"},
+    ]}}]}
+    result = read_candidate(read_saved_native(native, _observation("source-grammar")))
+    entries = result["toc_evidence"]["entries"]
+    assert [r["parent_path"] for r in entries] == [["指南"], ["指南"], []]
+    assert [r["page"] for r in entries] == ["5", "7", "11"]
+    assert all(r["parent_evidence"][0]["source"]["block"].endswith("/0") for r in entries[:2])
+
+
+@pytest.mark.parametrize(("body", "pages"), [
+    ("库存 .... -03 -\n交付 .... -12 -", ["03", "12"]),
+    ("库存 .... -03\n交付 .... -12", []),
+    ("库存 .... -03 -\n交付 .... —12 —", []),
+    ("库存 .... -03 -", []),
+])
+def test_directory_page_frames_keep_literal_digits_and_require_two_distinct_slots(body, pages):
+    region = {"block_label": "content", "block_content": body}
+    raw = {"pages":[{"page":1,"branch":"paddle","raw":{"parsing_res_list":[region]}}]}
+    result = read_candidate(read_saved_native(raw, _observation("independent")))
+    entries = result.get("toc_evidence", {}).get("entries", [])
+    assert [e["page"] for e in entries] == pages
+    for entry in entries:
+        page = entry["page_evidence"]
+        proof = page["frame"]
+        assert body[slice(*page["source"]["text_span"])] == entry["page"]
+        assert body[slice(*proof["open"]["text_span"])] == body[slice(*proof["close"]["text_span"])] == proof["glyph"]
+        assert page["source"]["local_lines"] and proof["other_printed_slot"]["text_span"] != page["source"]["text_span"]

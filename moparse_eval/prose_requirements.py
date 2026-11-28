@@ -25,6 +25,12 @@ _ORDINAL = re.compile(r"^\s*(?:\((\d+)\)|([0-9]+|[A-Za-z])[.)、])\s+")
 _RECORD_PRIMARY = re.compile(r"Name|Entity|Company|Subject|名称|姓名|主体|公司名称", re.I)
 _RECORD_IDENTITY = re.compile(r"Role|Type|Code|Identifier|ID|Region|职务|类型|地区|证券代码", re.I)
 _RECORD_PAIR = re.compile(r"\s*(?P<attribute>[^:：=\n]+?)\s*[:：=]\s*(?P<value>.*?)\s*$", re.S)
+_SPACED_APOSTROPHE = re.compile(r"(?<=[A-Za-z])[ \t]*(['’])[ \t]*(?=(?:s|t|d|m|re|ve|ll)\b(?![ \t]*['’]))")
+_ATTACHED_SENTENCE_START = re.compile(r"[A-Z][A-Za-z]*[a-z][A-Za-z]*(?=\s|,)")
+
+
+def _join_spaced_apostrophes(text: str) -> str:
+    return _SPACED_APOSTROPHE.sub(r"\1", text)
 
 
 def _result() -> dict[str, Any]:
@@ -62,17 +68,25 @@ def _unresolved_subject_context(value: str) -> bool:
     return bool(numbered or temporal_clause)
 
 
-def _sentence_spans(text: str) -> list[tuple[int, int]]:
+def _sentence_spans(text: str, *, comparison_typography: bool = False) -> list[tuple[int, int]]:
     result, start = [], 0
     for match in re.finditer(r'''[.!?。！？]["”’」』）)\]]*''', text):
         end = match.end()
         ordinal = _ORDINAL.match(text, start)
         if ordinal and match.start() < ordinal.end():
             continue
+        if (comparison_typography and match[0].startswith(".") and match.start() > start
+                and text[match.start() - 1].isalpha()
+                and (note := re.match(r"(?:[⁰¹²³⁴⁵⁶⁷⁸⁹]+|[0-9]{1,2})(?=\s+[A-Z])", text[end:]))):
+            end += note.end()
         if text[match.start()] in ".!?" and end < len(text) and not text[end].isspace():
-            continue
-        if _enclosed(text, end):
-            continue
+            if not comparison_typography or not _ATTACHED_SENTENCE_START.match(text, end):
+                continue
+        if _enclosed(text, end, comparison_typography=comparison_typography):
+            closer = re.match(r'''[ \t]+["”’」』）)\]]+''', text[end:]) if comparison_typography else None
+            if not closer or _enclosed(text, end + closer.end(), comparison_typography=True):
+                continue
+            end += closer.end()
         before = text[start:match.start() + 1]
         if re.search(r"(?:[A-Za-z]\.){2,}$|\b(?:Mr|Mrs|Ms|Dr|Prof|Inc|Corp|Ltd)\.$", before):
             continue
@@ -102,6 +116,14 @@ def _skeleton(text: str) -> list[str]:
     projected = _QUANTITY.sub(" ", text)
     return [match[0] for match in _WORDS.finditer(projected)
             if match[0].lower() not in _NEGATION | _NUMBER_WORDS]
+
+
+def paragraph_sentence_anchor(text, source, start, end, spans):
+    for a, b in spans:
+        if b <= start or end <= a:
+            words = _skeleton(text[a:b])
+            if len(words) >= 3:
+                return {'words': words[:12], 'source': _source(source, a, b)}
 
 
 def _action(predicate: str) -> str | None:
@@ -164,17 +186,21 @@ def _record_context(parents, source):
     return record, evidence, blockers
 
 
-def _enclosed(text: str, position: int) -> bool:
+def _enclosed(text: str, position: int, *, comparison_typography: bool = False) -> bool:
     quote = None
     depth = 0
     closes = {"\"": "\"", "'": "'", "“": "”", "‘": "’", "「": "」", "『": "』"}
+    word_apostrophes = set()
+    if comparison_typography:
+        word_apostrophes = {match.start(1) for match in _SPACED_APOSTROPHE.finditer(text, 0, position)}
     for index, character in enumerate(text[:position]):
-        if character in {"'", "’"} and index and index + 1 < len(text) and text[index - 1].isalpha() and text[index + 1].isalpha():
+        if index in word_apostrophes or (character in {"'", "’"} and index and index + 1 < len(text)
+                                       and text[index - 1].isalpha() and text[index + 1].isalpha()):
             continue
         if quote:
             if character == quote:
                 quote = None
-        elif character in closes:
+        elif character in closes and not (comparison_typography and character == "'" and index and text[index - 1].isalpha()):
             quote = closes[character]
         elif character in "(（[":
             depth += 1
@@ -435,8 +461,10 @@ def read_prose_requirements(text: str, source: dict[str, Any], *, label: str | N
         if fact["logic"]["coordination"]:
             result["pending_requirements"].append({"kind": "coordinated_modal_actions", "operator": "and",
                 "subject": fact["subject"], "actions": action.split(" and "), "predicate": predicate,
-                "qualifiers": copy.deepcopy(q), "source": copy.deepcopy(fact["source"])})
+                "qualifiers": copy.deepcopy(q), "source": copy.deepcopy(fact["source"]),
+                "comparison_domain": "sentence_interpretation"})
             result["blockers"].append({"reason": "coordinated_action_granularity_unsupported",
+                                       "kind": "proposition", "comparison_domain": "sentence_interpretation",
                                        "source": copy.deepcopy(fact["source"]), "layers": ["B"]})
     for blocker in result["blockers"]:
         blocker.setdefault("layers", ["B"])
@@ -478,12 +506,21 @@ def prose_endpoint(text: str, source: dict[str, Any], *, scope: tuple[str, ...] 
     body_source = _source(source, ordinal.end(), len(text)) if ordinal else source
     parsed = read_prose_requirements(body, body_source, scope=scope, label=label, label_source=label_source, parents=parents)
     facts = parsed["facts"]
+    neighbor = None
     if len(facts) == 1:
         item = facts[0]
         identity = {"subject": item["subject"], "action": item["attribute"],
                     "modal": item["qualifiers"].get("modality"), "ordinal": (ordinal[1] or ordinal[2]) if ordinal else None}
         if item.get("identity_facets"):
             identity["identity_facets"] = copy.deepcopy(item["identity_facets"])
+        # A paragraph with one machine-readable action may contain several
+        # other sentences. An independently printed sentence can distinguish
+        # two such paragraphs without using the tested action's object or value.
+        statement = item.get('statement_source', item['source'])
+        if statement.get('text_span'):
+            offset = body_source.get('text_span', [0])[0]
+            left, right = statement['text_span']
+            neighbor = paragraph_sentence_anchor(body, body_source, left - offset, right - offset, _sentence_spans(body))
         scope = item["scope"]
     else:
         identity = {"lexical_anchor": _skeleton(body), "ordinal": (ordinal[1] or ordinal[2]) if ordinal else None}
@@ -519,6 +556,7 @@ def prose_endpoint(text: str, source: dict[str, Any], *, scope: tuple[str, ...] 
             period_evidence = {'text': temporal['qualifiers']['period'],
                                'source': temporal['qualifier_sources']['period']}
     return {"id": identifier, "identity": identity, "scope": list(scope), "text": text,
+            **({'paragraph_neighbor': neighbor} if neighbor else {}),
             "source": copy.deepcopy(source), "content_slots": [{"span": [match.start() + (ordinal.end() if ordinal else 0), match.end() + (ordinal.end() if ordinal else 0)],
                                                                  "text": match[0], "source": _source(body_source, match.start(), match.end())}
                                                                  for match in _QUANTITY.finditer(body)],
@@ -572,6 +610,14 @@ def read_prose_sequence(units: list[dict[str, Any]], *, scope: tuple[str, ...] |
                               label=unit.get("label", unit.get("printed_label")), label_source=unit.get("label_source"),
                               parents=unit.get("parents", ()))
         own_scope = node["scope"]
+        if question := unit.get('polar_owner'):
+            # The location comes from the question and alternative labels,
+            # even if the checked alternative reverses the answer.
+            node['identity'] = {'question': question['text'], 'alternatives': unit['polar_options']}
+            node['question_source'] = copy.deepcopy(question['source'])
+        if signer := unit.get('signer'):
+            node['identity']['signer'] = signer['text']
+            node['signer_source'] = copy.deepcopy(signer['source'])
         reference_owner = unit.get("reference_owner")
         reference_owner_evidence = unit.get("reference_owner_evidence", ())
         label = unit.get("label", unit.get("printed_label"))
@@ -602,9 +648,12 @@ def read_prose_sequence(units: list[dict[str, Any]], *, scope: tuple[str, ...] |
                     node["identity"]["owner"] = copy.deepcopy(proofs[0]["owner"])
             elif "lexical_anchor" in node["identity"]:
                 node["identity"]["lexical_anchor"] = _skeleton(" ".join(part["text"] for part in references["residual_spans"]))
+        neighbor = unit.get('paragraph_neighbor') or node.get('paragraph_neighbor')
+        if neighbor and ('action' in node['identity'] or node['identity'].get('role') == 'reference_directive'):
+            node['paragraph_neighbor'] = neighbor
         result["blockers"].extend(copy.deepcopy(node["context_blockers"]))
         result["endpoints"].append(node)
-        endpoint = {"identity": copy.deepcopy(node["identity"]), "scope": own_scope}
+        endpoint = {"identity": node["identity"], "scope": own_scope}
         scope_evidence = ({"kind": "explicit_parent_reference", "parent_id": parent,
                            "text": headings[parent]["text"], "source": copy.deepcopy(headings[parent]["source"])} if parent is not None
                           else {"kind": "unit_declared_scope", "scope": own_scope,
@@ -626,6 +675,13 @@ def read_prose_sequence(units: list[dict[str, Any]], *, scope: tuple[str, ...] |
                 if node.get(context_key):
                     result["relations"][-1][context_key] = copy.deepcopy(node[context_key])
         previous[key] = endpoint
+    counts = Counter(repr((node["identity"], node["scope"])) for node in result["endpoints"] if node.get('kind') != 'image_caption')
+    for node in result["endpoints"]:
+        neighbor = node.pop('paragraph_neighbor', None)
+        if (neighbor and counts[repr((node["identity"], node["scope"]))] > 1
+                and ('action' in node['identity'] or node['identity'].get('role') == 'reference_directive')):
+            node['identity']['other_sentence'] = list(neighbor['words'])
+            node['paragraph_identity_source'] = copy.deepcopy(neighbor['source'])
     counts = Counter(repr((node["identity"], node["scope"])) for node in result["endpoints"] if node.get('kind') != 'image_caption')
     for node in result["endpoints"]:
         if node.get('kind') != 'image_caption' and counts[repr((node["identity"], node["scope"]))] > 1:

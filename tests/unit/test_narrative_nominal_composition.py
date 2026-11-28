@@ -4,7 +4,6 @@ from copy import deepcopy
 import pytest
 
 from moparse_eval.narrative_requirements import read_narrative
-from moparse_eval.requirement_ast import compare_requirement_ast
 
 SOURCE = {'path': '<independent-A-J>', 'lines': [17, 17]}
 CASES = [
@@ -134,56 +133,8 @@ def test_every_a_j_role_and_nominal_node_retains_actual_source_spans(case, text,
                 assert text[a - offset:b - offset] == node[key]
 
 
-@pytest.mark.parametrize('case,text,_facts', CASES, ids=[case[0] for case in CASES])
-@pytest.mark.parametrize('mutation', ['node_deletion', 'relation_deletion', 'scope_change', 'subject_change'])
-def test_a_j_independently_established_oracles_reject_ast_mutations(case, text, _facts, mutation):
-    required = read(text)['logic'][0]
-    actual = deepcopy(required)
-    leaf = first(actual, 'proposition')
-    if mutation == 'node_deletion':
-        del leaf['object_phrase']
-    elif mutation == 'relation_deletion':
-        # Grammatical roles themselves are required relationships, even when
-        # an example has no PP or condition operator.
-        del leaf['subject']
-    elif mutation == 'scope_change':
-        leaf['scope'] = ['A different heading']
-    else:
-        leaf['subject'] = 'A different owner'
-    decision = compare_requirement_ast(required, actual)
-    assert decision['equivalent'] is False
-    assert decision['status'] in {'conflict', 'missing'}
 
 
-@pytest.mark.parametrize('case,text,_facts', CASES, ids=[case[0] for case in CASES])
-def test_a_j_close_opposite_wording_is_not_semantically_equivalent(case, text, _facts):
-    if case == 'A':
-        changed = text.replace('and cloud', 'or cloud')
-    elif case == 'B':
-        changed = text.replace('develops and', 'develops or')
-    elif case == 'C':
-        changed = text.replace('hardware and software', 'hardware or software')
-    elif case == 'D':
-        changed = text.replace('international customers', 'domestic customers')
-    elif case == 'E':
-        changed = text.replace('2024', '2025')
-    elif case == 'F':
-        changed = text.replace('may acquire', 'must acquire')
-    elif case == 'G':
-        changed = text.replace('does not acquire or', 'acquires or')
-    elif case == 'H':
-        changed = text.replace('does not operate', 'does operate')
-    elif case == 'I1':
-        changed = text.replace('and affiliates', 'and manages its affiliates')
-    elif case == 'I2':
-        changed = text.replace('and manages its affiliates', 'and affiliates')
-    else:
-        changed = text.replace('at least 80%', 'at most 80%')
-    expected, candidate = read(text), read(changed)
-    assert expected['complete'] and candidate['complete']
-    forward = compare_requirement_ast(expected['logic'][0], candidate['logic'][0])
-    backward = compare_requirement_ast(candidate['logic'][0], expected['logic'][0])
-    assert not forward['equivalent'] and not backward['equivalent']
 
 
 @pytest.mark.parametrize('text', [
@@ -330,19 +281,6 @@ def test_synchronized_constituent_and_provenance_deletion_cannot_hide_uninterpre
         validate_requirement_graph(graph)
 
 
-def test_shared_subject_and_clause_cannot_be_misread_as_a_third_ownership_object():
-    text = 'The company owns A and B, and does not operate C.'
-    result = read(text)
-    assert result['complete']
-    assert [(fact['attribute'], fact['value'], fact['qualifiers']['polarity']) for fact in result['facts']] == [
-        ('own', 'A', 'positive'), ('own', 'B', 'positive'), ('operate', 'C', 'negative')]
-    [tree] = result['logic']
-    assert (tree['kind'], tree['operator'], tree['mode']) == ('coordination', 'and', 'clauses')
-    assert tree['children'][1]['kind'] == 'negation'
-    assert tree['children'][1]['child']['subject'] == 'The company'
-    assert tree['children'][1]['child']['subject_source']['text_span'] == [0, 11]
-    opposite = read('The company owns A and B, but does not operate C.')
-    assert compare_requirement_ast(tree, opposite['logic'][0])['status'] == 'conflict'
 
 
 def test_shared_subject_clause_cannot_inherit_two_different_explicit_actors():

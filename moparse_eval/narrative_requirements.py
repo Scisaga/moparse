@@ -31,6 +31,7 @@ _REPORT = re.compile(r"(?P<subject>.+?)\s+(?:(?P<aux>do|does|did)\s+)?(?P<negati
 _RELATIVE = re.compile(r"\b(?:that|which|who)\b", re.I)
 _ACTION_JOIN = re.compile(r"\s+(?P<operator>and|or)\s+(?=(?:not\s+|never\s+)?(?:"
                           + "|".join(sorted(_ACTIONS, key=len, reverse=True)) + r")\b)", re.I)
+_ACTION_COMMA = re.compile(r"(?P<operator>,)\s+(?=" + _VERB.pattern + ")", re.I)
 _UNSUPPORTED = re.compile(r"\b(?:because|although|whereas|while|whether|whose|whom|therefore|otherwise)\b|[:：;；]", re.I)
 _REPORT_ACTIONS = {"say": "say", "says": "say", "said": "say", "report": "report", "reports": "report",
                    "reported": "report", "state": "state", "states": "state", "stated": "state"}
@@ -344,6 +345,8 @@ class _Reader:
         if actor is None:
             if boundary is None:
                 raise _Unknown('narrative_predicate_unresolved')
+            if self.syntax[start:boundary.start()].rstrip().endswith(','):
+                raise _Unknown('narrative_subject_boundary_unresolved')
             a, b = self.trim(start, boundary.start())
             auxiliary = re.search(r'\s+(?P<finite>do|does|did)(?:\s+(?:not|never))?\s*$', self.syntax[a:b], re.I)
             negative = None
@@ -395,6 +398,11 @@ class _Reader:
             operators = {match['operator'].lower() for match in joins}
             if len(operators) != 1:
                 raise _Unknown('narrative_mixed_coordination_unresolved')
+            if operators == {'and'}:
+                # Only a final printed conjunction licenses earlier serial
+                # predicates. A comma separating objects stays with its verb.
+                joins = sorted([*_ACTION_COMMA.finditer(self.syntax, vp, joins[-1].start()), *joins],
+                               key=lambda match: match.start())
             chunks, cursor = [], vp
             for join in joins:
                 chunks.append((cursor, join.start()))
@@ -434,7 +442,8 @@ class _Reader:
         a, b = self.trim(predicate.end(), end)
         if a == b and shared is not None:
             a, b = shared
-        negative = re.match(r'(?:not|never)\b\s*', self.syntax[a:b], re.I)
+        cessation = _ACTIONS[verb] == 'be' and re.match(r'no longer\s+(?!than\b)', self.syntax[a:b], re.I)
+        negative = cessation or re.match(r'(?:not|never)\b\s*', self.syntax[a:b], re.I)
         operator_span = None
         if negative:
             operator_span = [a, a + len(negative[0].rstrip())]
@@ -442,9 +451,15 @@ class _Reader:
         complement = _VERB.match(self.syntax, a, b)
         if _ACTIONS[verb] in {'have', 'be'} and complement and complement[0].lower() in _PAST:
             raise _Unknown('narrative_perfect_or_passive_unresolved')
-        return self.predicate_objects(actor, predicate[0], _ACTIONS[verb], [predicate.start(), predicate.end()], a, b,
+        phrase = self.predicate_objects(actor, predicate[0], _ACTIONS[verb], [predicate.start(), predicate.end()], a, b,
             statement_start=start, statement_end=end, finite=finite or (('past' if verb in _PAST else 'present', [predicate.start(), predicate.end()]) if not governed else None),
             operator_span=operator_span)
+        if cessation:
+            # "No longer" also asserts a change of state. Bare "not" proves
+            # only current negation. Both have their own printed qualifier.
+            phrase['child']['lexical_qualifiers'] = {'aspect': 'cessative'}
+            phrase['child']['lexical_qualifier_spans'] = {'aspect': operator_span}
+        return phrase
 
     def predicate_objects(self, actor, printed, attribute, predicate_span, a, b, *, statement_start,
                           statement_end, finite=None, operator_span=None):
@@ -458,7 +473,8 @@ class _Reader:
             raise _Unknown('narrative_quantified_comparison_scope_unresolved')
         direct_end, complements = predicate_complements(self, a, b, attribute, predicate_span)
         a, direct_end = self.trim(a, direct_end)
-        intransitive = a == direct_end and attribute in {'increase', 'decrease', 'operate', 'engage'} and complements
+        intransitive = a == direct_end and (attribute == 'begin' or
+            attribute in {'increase', 'decrease', 'operate', 'engage'} and complements)
         if a == direct_end and not intransitive:
             raise _Unknown('narrative_object_unresolved')
         spans, operator, separators = ([(a, a)], None, []) if intransitive else self.objects(a, direct_end)

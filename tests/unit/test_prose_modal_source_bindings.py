@@ -6,7 +6,7 @@ import pytest
 
 from moparse_eval.prose_requirements import read_prose_requirements
 from moparse_eval.requirement_graph import compile_requirement_graph, validate_requirement_graph
-from moparse_eval.three_layer import compile_markdown, grade_layers, read_candidate_markdown
+from moparse_eval.three_layer import compile_markdown
 
 TEXT = "Board may not review Report."
 SOURCE = {"path": "<invented-modal-roles>", "lines": [4, 4]}
@@ -67,16 +67,6 @@ def test_condition_exception_and_purpose_operators_retain_the_actual_separate_so
     assert relation["right"] == {"subject": "Board", "action": "review", "scope": []}
 
 
-@pytest.mark.parametrize("actual,b_correct,l_correct", [
-    (TEXT, 1, 3), ("Board may never review Report.", 1, 3),
-    ("Board must review Report.", 0, 1), ("Clerk may not review Report.", 0, 0),
-])
-def test_independent_synthetic_identity_and_operator_conflicts_do_not_erase_valid_neighbor_links(actual, b_correct, l_correct):
-    result = grade_layers(compile_markdown(TEXT), read_candidate_markdown(actual))
-    assert result["layers"]["B"]["numerator"] == b_correct
-    assert result["layers"]["B"]["denominator"] == 1
-    assert result["layers"]["L"]["numerator"] == l_correct
-    assert result["layers"]["L"]["denominator"] == 3
 
 
 def test_modal_predicate_source_mutation_is_rejected_against_the_unchanged_literal():

@@ -58,6 +58,8 @@ def interpret_reference_sources(sample_id: str, units: tuple[SourceUnit, ...]) -
     from .toc_evidence import read_toc
 
     reader = _Graph(sample_id)
+    reader.index_peer_columns((u.target['kind'], u.target.get('raw_text', u.target['text']), list(u.parents),
+                               u.target.get('list_span'), u.target['reference'], u.target.get('raw', '')) for u in units)
     toc = read_toc(blocks=_toc_syntax_blocks([unit.target for unit in units]),
                    source={"path": "<selected-expected-syntax>"})
     handled = reader.toc(toc)

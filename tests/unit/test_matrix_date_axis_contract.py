@@ -10,7 +10,6 @@ from copy import deepcopy
 
 from moparse_eval.matrix_evidence import read_matrix
 from moparse_eval.text_projection import project_table_text
-from moparse_eval.three_layer import compile_markdown, grade_layers, read_candidate
 
 TABLE_SOURCE = {"path": "#/tables/0", "page": 1, "lines": [], "block": "table:0"}
 SAMPLE = "controlled-native-date-axis"
@@ -93,37 +92,6 @@ def test_unread_fiscal_date_axis_keeps_raw_cells_and_has_same_source_pending():
     assert {"cell:2:1", "cell:2:2"} <= affected_cells(result.get("pending_requirements", []))
 
 
-def test_unread_fiscal_date_axis_withdraws_both_business_and_relation_layers():
-    cells = fiscal_date_cells()
-    candidate = read_candidate({
-        "sample_id": SAMPLE,
-        "pipeline": "controlled-native",
-        "status": "success",
-        "pages": [{"page": 1, "blocks": [{
-            "id": "table:0", "kind": "table", "native_path": TABLE_SOURCE["path"], "cells": cells,
-        }]}],
-        "relations": [],
-    })
-    assert_original_cells(candidate["text_projection"], cells)
-    if actual_date_axis_is_read(candidate["business"]):
-        return
-
-    requirements = compile_markdown(
-        "- Period: Jan 26, 2027; Utilization: 17.0%\n"
-        "- Period: Jan 28, 2026; Utilization: 11.0%",
-        sample_id=SAMPLE,
-    )
-    assert requirements["blockers"] == []
-    assert len(requirements["business"]) == 2
-    grade = grade_layers(requirements, candidate)
-    assert grade["publishable"] is False, "A zero-hit date query is a reader gap, not a publishable candidate error"
-    assert {"cell:2:1", "cell:2:2"} <= affected_cells(grade["pending_requirements"]["candidate"])
-    for layer in ("B", "L"):
-        assert grade["layers"][layer]["complete"] is False
-        assert grade["layers"][layer]["score"] is None
-        assert any(item["side"] == "candidate" and layer in item.get("layers", ["B", "L"])
-                   and item.get("source", {}).get("path") == TABLE_SOURCE["path"]
-                   for item in grade["blockers"])
 
 
 def test_calendar_year_axis_remains_supported():

@@ -2,10 +2,40 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 _HEADING_ROLES = {"section_header", "heading", "title", "doc_title", "paragraph_title"}
 HEADING_SCOPE_EVIDENCE = "declared_native_heading_level_and_sequence"
+
+
+def native_visible_text(block: dict[str, Any]) -> str:
+    from .representations import visible_text
+
+    text, form = block.get('text', ''), block.get('text_format', 'plain')
+    if (block.get('kind') in _HEADING_ROLES and form == 'markdown'
+            and re.match(r'^\s*[0-9]+[.)]\s+\S', text) and '\n' not in text.strip()):
+        # The producer declared one heading. Its printed ordinal is part of
+        # that title; treating the string as a standalone Markdown list drops it.
+        from .expected_readback import inline_text
+        return inline_text(text)
+    return visible_text(text, form)
+
+
+def _same_heading_export(block, exported):
+    from .representations import visible_text
+    from .metrics import normalize_text
+
+    def key(text):
+        return re.sub(r'\\[rn]|\s+', '', normalize_text(text, collapse_whitespace=True))
+    primary, exported = key(native_visible_text(block)), key(visible_text(exported, 'markdown'))
+    if primary == exported:
+        return True
+    # A title already identified in the SDK may print a terminal period or
+    # leader omitted in its own export. This binds the level only. The AST
+    # and T still use the literal primary title, retaining its punctuation.
+    return (block.get('kind') in _HEADING_ROLES and bool(primary.rstrip('.。…．'))
+            and primary.rstrip('.。…．') == exported.rstrip('.。…．'))
 
 
 def heading_evidence(block: dict[str, Any]) -> dict[str, Any]:
@@ -32,7 +62,14 @@ def heading_evidence(block: dict[str, Any]) -> dict[str, Any]:
         result["markdown_status"] = "not_heading"
         if len(tokens) == 3 and tokens[0].type == "heading_open" and tokens[2].type == "heading_close":
             result["markdown_heading_level"] = int(tokens[0].tag[1:])
-            if visible_text(tokens[1].content, "markdown").strip():
+            # A uniquely located SDK item can declare its heading level in its own
+            # export. Its original label remains the sole text of the heading.
+            path = block.get('native_path')
+            local_level = (role == 'heading' and isinstance(path, str) and bool(native_visible_text(block).strip())
+                           and block.get('native_export_markdown_path') in {path + '/research_export_markdown', path + '/markdown'})
+            if isinstance(exported, str) and not local_level and not _same_heading_export(block, exported):
+                result.update(status="native_heading_text_conflict", markdown_status="text_conflict")
+            elif visible_text(tokens[1].content, "markdown").strip():
                 result.update(resolved_level=result["markdown_heading_level"],
                               status="markdown_heading", level_source=source,
                               markdown_status="single_heading")
@@ -107,3 +144,34 @@ def native_relations(observation: dict[str, Any]) -> list[dict[str, Any]]:
     for edge in edges:
         unique.setdefault((edge["type"], edge["source"], edge["target"]), edge)
     return list(unique.values())
+
+
+def explicit_table_continuation(observation, edge):
+    """Authenticate the physical table endpoints independently of column inheritance."""
+    if edge.get('type') != 'continues':
+        return None
+    src, dst = edge.get('source'), edge.get('target')
+    if not src or not dst or src == dst:
+        return None
+    endpoints = []
+    for table_id in (src,dst):
+        records = [r for r in observation.get('native_table_declarations', ()) if r.get('table_id') == table_id]
+        containers = [t for t in observation.get('native_containers', ()) if t.get('id') == table_id and t.get('label') == 'table']
+        if len(records) != 1 or len(containers) != 1:
+            return None
+        record, owner = records[0], containers[0]
+        pages = owner.get('provenance_pages', [])
+        blocks = [b for page in observation.get('pages', ()) if [page.get('page')] == pages for b in page.get('blocks', ())
+                  if b.get('id') in owner.get('native_children', ()) and b.get('cells')]
+        if (len(blocks) != 1 or len(pages) != 1 or type(pages[0]) is not int
+                or record.get('native_path') != owner.get('native_path') or not record.get('document_table_path')):
+            return None
+        endpoints.append((record, pages[0], blocks[0]['id']))
+    prior, current = (e[0] for e in endpoints)
+    if (current.get('status') != 'linked' or current.get('continues_prev') is not True or current.get('previous_table_id') != src
+            or current.get('document_path') != prior.get('document_path') or endpoints[0][1]+1 != endpoints[1][1]
+            or edge.get('source_native_path') != prior['document_table_path'] or edge.get('target_native_path') != current['document_table_path']
+            or edge.get('native_path') != current['native_path'] + '/continues_prev'):
+        return None
+    return {'edge':dict(edge),'tables':[{'container':r['table_id'],'block':b,'page':pg} for r,pg,b in endpoints],
+            'basis':'declared_continuation_between_physical_tables'}

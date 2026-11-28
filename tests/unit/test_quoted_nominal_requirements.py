@@ -159,3 +159,13 @@ def test_quoted_actor_inner_or_and_outer_negative_alternatives_keep_distinct_rol
     assert all(item["qualifiers"]["polarity"] == "negative" for item in result["semantic_operands"])
     assert [[quote["role"] for quote in item["quoted_nominals"]]
             for item in result["semantic_operands"]] == [["subject", "object"], ["subject", "object"]]
+
+
+def test_thousands_mark_in_unit_preserves_real_quotation_boundaries():
+    from moparse_eval.quoted_nominal import scan_quoted_nominals
+
+    source = {'path': '<controlled>', 'lines': [1, 1]}
+    assert not scan_quoted_nominals('Volume (’000 lots)', source)['matched']
+    observed = scan_quoted_nominals("Volume ('000 shares) and 'Alpha'", source)
+    assert not observed['errors'] and [q['text'] for q in observed['scopes']] == ["'Alpha'"]
+    assert scan_quoted_nominals('Volume (’invalid)', source)['errors']

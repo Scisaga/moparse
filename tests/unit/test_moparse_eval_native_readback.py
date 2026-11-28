@@ -431,9 +431,9 @@ def test_missing_native_keeps_available_candidate_content_and_status(tmp_path, m
 
     run, source_observation, _, untouched = _synthetic_run(tmp_path, monkeypatch, native_status="missing")
     case = json.loads((run / "run.json").read_text())["cases"][0]
-    derived = native_observation(run, case, analysis=run / "analysis", software_id="synthetic-software")
+    derived = native_observation(run, case)
     original = json.loads(source_observation.read_text())
-    assert derived["scoring_readback"]["native_status"] == "native_missing"
+    assert derived["native_status"] == "native_missing"
     assert derived["status"] == original["status"] == "completed"
     assert derived["pages"] == original["pages"]
     assert derived["timing"] == original["timing"]
@@ -441,15 +441,16 @@ def test_missing_native_keeps_available_candidate_content_and_status(tmp_path, m
     assert all(path.read_bytes() == payload for path, payload in untouched.items())
 
 
-def test_common_reader_does_not_publish_engineering_readback_errors(tmp_path, monkeypatch):
+def test_common_reader_retains_saved_text_on_engineering_readback_error(tmp_path, monkeypatch):
     from moparse_eval.expected_evaluation import native_observation
 
-    run, _, _, untouched = _synthetic_run(tmp_path, monkeypatch, native_status="malformed")
+    run, original, _, untouched = _synthetic_run(tmp_path, monkeypatch, native_status="malformed")
     case = json.loads((run / "run.json").read_text())["cases"][0]
     before = (run / "run.json").read_bytes()
-    with pytest.raises(ValueError, match="reader failed; repair readback"):
-        native_observation(run, case, analysis=run / "analysis")
-    assert not (run / "analysis").exists()
+    derived = native_observation(run, case)
+    assert derived["native_status"] == "readback_error"
+    assert derived["errors"][-1]["basis"] == "saved_observation"
+    assert derived["pages"] == json.loads(original.read_text())["pages"]
     assert (run / "run.json").read_bytes() == before
     assert all(path.read_bytes() == payload for path, payload in untouched.items())
 

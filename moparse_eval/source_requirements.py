@@ -113,10 +113,29 @@ def plan_field_body(text: str, source: dict[str, Any]) -> dict[str, Any] | None:
             break
     if body.startswith('//'):
         return None  # A URI scheme colon cannot create a narrative field.
+    if re.fullmatch(r'[^；;:：，,。！？!?]+(?:公司|[银銀]行|事[务務]所)[。.]?', body):
+        from .entity_requirements import read_entity_requirements
+
+        names = read_entity_requirements(text, source)
+        if names['facts'] and all(f.get('entity_syntax') == 'labelled' for f in names['facts']) and not names['blockers']:
+            return None
     references = read_explicit_references(body, source)
     reference_body = references["matched"] and bool(references["consumed_spans"] or references["unresolved"])
     if not body or _ATOMIC_ROLE.fullmatch(label) or _ASSERTED_LABEL.search(label) or (is_ordinary_scalar_field(label, body) and not reference_body):
         return None
+    if not _BODY_ROLE.fullmatch(label) and re.search(r'[;；]', body):
+        from .field_sequence_requirements import read_labelled_record
+
+        record = read_labelled_record(text, source)
+        if record['facts'] and not record['blockers']:
+            return None
+    if re.search(r'[，,]\s*其中$', label):
+        from .cjk_measurement_requirements import read_cjk_measurements
+
+        main = re.sub(r'[，,]\s*其中$', '', label)
+        if (read_cjk_measurements(main, source)['facts'] or
+                re.search(r'(?:[為为]|同比(?:增加|增[長长]|降低|[下上][升降]))\s*(?:人民[币幣]|美元|港元)?[0-9,.]+(?:[万萬億亿]?元|%)', main)):
+            return None  # The amount preceding the breakdown has its own asserted value.
     # Explicit period/scalar syntax is owned by the series reader even when a
     # printed change direction is also a finite narrative verb. Route by that
     # source schema, never by the vocabulary of a particular direction token.
@@ -159,6 +178,61 @@ def plan_field_body(text: str, source: dict[str, Any]) -> dict[str, Any] | None:
             "controls": controls}
 
 
+def bound_glossary_field(part, facts):
+    """A glossary entry belongs to the fact with its exact term, definition and original bounds."""
+    value, origin = part['text'], part['source']
+    key, definition = (piece.strip() for piece in value.split('=', 1))
+    offset = origin['text_span'][0]
+    start = offset + value.index(definition, value.index('=') + 1)
+    names = ('path', 'lines', 'cell', 'block', 'native_path')
+    matches = [f for f in facts if not f.get('subject') and f.get('attribute') == key and f.get('value') == definition
+               and all(f.get('source', {}).get(k) == origin.get(k) for k in names)
+               and f.get('attribute_source', {}).get('text_span') == [offset, offset + len(key)]
+               and f.get('value_source', {}).get('text_span') == [start, start + len(definition)]]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _glossary_note(text, source, pieces, separators):
+    """Expose explicitly keyed definitions after a printed note or glossary label."""
+    from .prose_requirements import _sentence_spans
+
+    title = re.match(r'(?P<label>Notes?|Glossary|Definitions?|释义|釋義|注释|註釋)\s*[:：]\s*', text, re.I)
+    if not title or len(pieces) < 2:
+        return None
+    term = re.compile(r"[A-Za-z][\w’'-]*(?: [A-Za-z][\w’'-]*){0,5}|[\u3400-\u9fff]{1,15}")
+    offset = source.get('text_span', [0])[0]
+    def fragment(a, b, kind):
+        return {'text': text[a:b], 'source': {**source, 'text_span': [offset + a, offset + b]}, 'syntax': kind}
+    # Keep the introductory words, every term and definition, and any ordinary
+    # sentences following the last definition at their original positions.
+    # A legend consisting solely of unit-symbol expansions is already judged
+    # together as printed text, including its equals signs.
+    unit_name = r'(?:kilo|mega|giga|tera|milli|micro|nano)?(?:watt|joule|volt|ampere|metre|meter|gram|hertz|pascal)(?:[ -]hours?)?s?'
+    if all(re.fullmatch(r'\s*[A-Za-zµμ]{1,6}\s*=\s*' + unit_name + r'\.?\s*', text[title.end() if i == 0 else a:b], re.I)
+           for i, (a, b) in enumerate(pieces)):
+        return None
+    parts = [fragment(0, len(title[0].rstrip()), 'glossary_title')]
+    seen = set()
+    for i, (a, b) in enumerate(pieces):
+        a = title.end() if not i else a
+        field = re.fullmatch(r'\s*(?P<term>[^=;；]+?)\s+=\s+(?P<body>.+?)\s*', text[a:b], re.S)
+        if not field or not term.fullmatch(field['term']) or field['term'].casefold() in seen:
+            return None
+        seen.add(field['term'].casefold())
+        body = field['body']
+        if not re.match(r'[A-Za-z\u3400-\u9fff]', body):
+            return None
+        sentences = _sentence_spans(body)
+        if not sentences:
+            return None
+        body_start = a + field.start('body')
+        parts.append(fragment(a + field.start('term'), body_start + sentences[0][1], 'glossary_definition'))
+        parts.extend(fragment(body_start + x, body_start + y, 'sentence') for x, y in sentences[1:])
+    controls = [{'text': text[a:b], 'source': {**source, 'text_span': [offset+a, offset+b]},
+                 'reason': 'explicit_glossary_separator'} for a, b in separators]
+    return {'rule_id': 'explicit_glossary_note', 'fragments': parts, 'controls': controls}
+
+
 def plan_mixed_source(text: str, source: dict[str, Any]) -> dict[str, Any] | None:
     """Split only a proved multi-field sequence, preserving all raw offsets.
 
@@ -187,6 +261,8 @@ def plan_mixed_source(text: str, source: dict[str, Any]) -> dict[str, Any] | Non
     if quote or stack or not spans:
         return None
     spans.append((start, len(text)))
+    if text.count('=') >= 2 and (glossary := _glossary_note(text, source, spans, separators)):
+        return glossary
     # A soft line inside an explicit equation's unfinished value is not a
     # new assertion. Keep the original newline and offsets; independently
     # labelled or interpretable statements still establish real boundaries.
@@ -216,8 +292,20 @@ def plan_mixed_source(text: str, source: dict[str, Any]) -> dict[str, Any] | Non
     # treating ordinary enumerations in a single field as independent facts.
     if not fields or not fields[0]:
         return None
+    from .field_sequence_requirements import _RECORD_ENTITY, read_field_sequence_requirements, read_labelled_record
     from .record_ast import read_list_record
 
+    numbered = [fields[0][2], *(text[a:b].strip() for a, b in trimmed[1:])]
+    if (len(numbered) >= 2 and len(numbered) <= 10
+            and all(part.startswith(ordinal + '是') for part, ordinal in zip(numbered, '一二三四五六七八九十'))):
+        return None  # All numbered clauses are values under the same printed field.
+    record = read_labelled_record(text, source)
+    if (record['facts'] and not record['blockers'] or record['matched'] and (
+            _RECORD_ENTITY.fullmatch(fields[0][1].strip()) or re.fullmatch(r'Period|[期區区]間|期间|[项項]目|Item', fields[0][1].strip(), re.I))):
+        return None  # An explicitly named counterparty owns its sibling columns, including a verb inside its legal name.
+    if re.fullmatch(r'[项項]目|Item', fields[0][1].strip(), re.I) and all(fields):
+        if read_field_sequence_requirements(text, source)['facts']:
+            return None  # The measured first field names every date column in its row.
     if read_list_record(text, source):
         return None  # Each dated clause is a group inside the same printed list record.
     from .series_requirements import _CAUSE, _annual_scalar_start

@@ -8,6 +8,7 @@ business vote, infer a company from a pronoun, or continue a later peer list.
 from __future__ import annotations
 
 import copy
+import json
 import re
 from typing import Any
 
@@ -95,22 +96,282 @@ def _block_source(block):
     return block.get("source", block.get("reference", {}))
 
 
-_CATEGORY_LABEL = re.compile(r'(?:business )?(?:segment|division|category)|分部|业务分部|業務分部|板块|板塊|类别|類別', re.I)
+def shared_record_note(units, index):
+    """A statement explicitly shared by the named records in the next printed list."""
+    from .three_layer import _pair_sources
+
+    unit = units[index]
+    source, text = unit['source'], unit['text']
+    match = re.fullmatch(r'(?:下列|以下)各(?P<row>[^，。；;：:]{1,20}?)(?:[記记][錄录])?的'
+                         r'(?P<fields>[^，。；;]+?)(?:[两兩]列)?均[為为](?P<value>[^，。；;]+)'
+                         r'(?:，(?P<extra>[^，。；;]+?)均[為为](?P<other>[^，。；;]+))?[。.]?', text)
+    if not match or unit.get('parents') or unit.get('kind') != 'text':
+        return None
+    rows, band, axis = [], None, None
+    for sibling in units[index + 1:]:
+        layout = sibling.get('syntax_evidence') or sibling
+        if layout.get('kind') not in {'item', 'list_item', 'parent_label'} or not _same_stream(unit, sibling):
+            break
+        group = _list_span(layout)
+        if not group or band and group != band:
+            break
+        if sibling.get('parents'):
+            continue
+        if re.match(r'\s*(?:合[计計]|[总總][计計]|小[计計]|(?:sub)?total)\s*[;；:：]', sibling['text'], re.I):
+            break
+        pairs = _pair_sources(sibling['text'], sibling['source'])
+        if len(pairs) < 2:
+            return None
+        label, name, label_source, name_source = pairs[0]
+        owner = match['row']
+        if label != (axis or label) or not (owner in label or label in owner
+                or owner in {'人员', '人員', '股东', '股東'} and label in {'姓名', '股东名称', '股東名稱'}):
+            return None
+        if not name or not re.search(r'[A-Za-z\u3400-\u9fff]', name):
+            return None
+        axis = label
+        rows.append({'anchor': [label, name], 'source': name_source, 'label_source': label_source, 'row_source': sibling['source']})
+        band = group
+    if len(rows) < 2:
+        return None
+    return {'source': _source(source, 0, len(text)), 'members': rows, 'statements': {
+        k: {'text': match[k], 'source': _source(source, *match.span(k))} for k in match.groupdict() if match[k]}}
+
+
+def _paragraph_groups(units, index):
+    """Read one contiguous list of named groups and their indented paragraphs."""
+    declaration = units[index]
+    following = units[index + 1:]
+    if not following:
+        return []
+    band = _list_span(following[0].get('syntax_evidence') or following[0])
+    if not band:
+        return []
+    groups = []
+    for position, unit in enumerate(following, index + 1):
+        syntax = unit.get('syntax_evidence') or unit
+        if (not _same_stream(declaration, unit) or _list_span(syntax) != band or unit.get('scope', []) != declaration.get('scope', [])
+                or syntax.get('kind') not in {'item', 'list_item', 'parent_label'}):
+            break
+        raw = unit.get('text', '')
+        if not unit.get('parents'):
+            if (not raw.rstrip().endswith((':', '：')) or any(g['label'] == raw for g in groups)
+                    or groups and not groups[-1]['paragraphs']):
+                return []
+            groups.append({'index': position, 'label': raw, 'source': _source(unit['source'], 0, len(raw)), 'paragraphs': []})
+        elif (groups and unit['parents'] == [groups[-1]['label']]
+              and re.search(r'[。！？!?]|\.(?:\s|$)', raw) and not re.match(r'^[^。.!?;；:：]{1,55}[:：]', raw)):
+            groups[-1]['paragraphs'].append(position)
+        else:
+            return []
+    return groups if len(groups) >= 2 and groups[-1]['paragraphs'] else []
+
+
+def attach_printed_introductions(blocks, units):
+    """Attach a plain lead-in and the members printed in its next list.
+
+    This reading carries no person or period from the introductory paragraph.
+    The typed enumeration grammar continues to own declarations of those roles.
+    """
+    from .prose_requirements import _skeleton
+
+    for index, (block, unit) in enumerate(zip(blocks, units, strict=True)):
+        text = unit.get('text', '')
+        if block['role'] == 'text' and re.match(r'(?:下列|以下)各', text) and (note := shared_record_note(units, index)):
+            block['printed_introduction'] = note
+            continue
+        if block['role'] not in {'text', 'item'} or block.get('parents') or not _CUE.search(text):
+            continue
+        declaration = read_enumeration_intro(text, block['source'])
+        if declaration['lexical_complete'] and (groups := _paragraph_groups(units, index)):
+            members = [{'anchor': _skeleton(g['label']), 'source': g['source']} for g in groups]
+            block['printed_introduction'] = {'source': declaration['source'], 'members': members}
+            for group in groups:
+                for pos in [group['index'], *group['paragraphs']]:
+                    blocks[pos]['collection_path'] = {'roles': declaration['roles'], 'group': {
+                        'text': group['label'], 'source': group['source']}, 'introduction': declaration['source']}
+            continue
+        if declaration['lexical_complete'] or declaration['roles']:
+            continue
+        # A dated or hypothetical declaration with a missing actor still
+        # needs the existing role-binding decision. Longer ordinary prose can
+        # carry the same date elsewhere without declaring a list actor.
+        if re.match(r'\s*(?:如果|除非|if\b|unless\b|(?:In\s+)?(?:19|20)\d{2}年?\s*[,，])', text, re.I) and not re.search(r'[。！？]|[.!?]\s', text):
+            continue
+        following = units[index + 1:index + 2]
+        if not following:
+            continue
+        first = following[0]
+        if block['role'] == 'item' and (first.get('kind') not in {'item', 'parent_label', 'list_item'}
+                or _list_span(first.get('syntax_evidence') or first) == _list_span(unit.get('syntax_evidence') or unit)):
+            continue
+        members = []
+        if first.get('kind') in ('item', 'parent_label', 'list_item'):
+            first_band = _list_span(first.get('syntax_evidence') or first)
+            if not first_band or first.get('parents'):
+                continue
+            for sibling_index, sibling in enumerate(units[index + 1:], index + 1):
+                if (sibling.get('kind') not in ('item', 'parent_label', 'list_item')
+                        or sibling.get('scope', []) != unit.get('scope', [])
+                        or sibling['source'].get('path') != block['source'].get('path')
+                        or _list_span(sibling.get('syntax_evidence') or sibling) != first_band):
+                    break
+                if sibling.get('parents'):
+                    continue
+                raw = sibling['text']
+                field = re.match(r'([^:：;；\n]+?)\s*[:：]', raw)
+                label = field[1] if field else raw
+                anchor_source = None
+                if field and re.search(r'[;；]', raw):
+                    from .three_layer import _pair_sources
+
+                    names = [(value, origin) for key, value, _, origin in _pair_sources(raw, sibling['source'])
+                             if re.fullmatch(r'(?:[\w ]*名[称稱]|姓名|[認认][購购]方|(?:project|company|entity) name|title)', key, re.I)
+                             and re.search(r'[A-Za-z\u3400-\u9fff]', value)]
+                    if len(names) == 1:
+                        label, anchor_source = names[0]
+                children = units[sibling_index + 1:sibling_index + 2]
+                if field and anchor_source is None and children and children[0].get('parents', [])[-1:] == [raw]:
+                    # A numbered record may repeat the same key for every
+                    # parent. Its printed name identifies the row; the
+                    # children's quantities must never select that identity.
+                    name = raw[field.end():].strip()
+                    if name and re.search(r'[A-Za-z\u3400-\u9fff]', name) and not re.search(r'[;；]', name):
+                        label = raw
+                anchor = _skeleton(label)
+                if not anchor:
+                    members.clear()
+                    break
+                members.append({'anchor': anchor, 'source': anchor_source or _source(sibling['source'], 0, len(label))})
+            if not members or len({tuple(m['anchor']) for m in members}) != len(members):
+                continue
+        block['printed_introduction'] = {'source': declaration['source'], 'members': members}
+
+
+def same_introduced_list(expected, actual):
+    if not same_paragraph_group(expected, actual):
+        return False
+    declaration = expected.get('printed_introduction')
+    if not declaration or not declaration['members']:
+        return True
+    other = actual.get('printed_introduction', {})
+    return sorted(tuple(m['anchor']) for m in declaration['members']) == sorted(
+        tuple(m['anchor']) for m in other.get('members', []))
+
+
+def same_paragraph_group(expected, actual):
+    left = expected.get('collection_path')
+    if not left:
+        return True
+    right = actual.get('collection_path')
+    return bool(right and left['group']['text'] == right['group']['text'] and
+                {k: v['text'] for k, v in left['roles'].items()} == {k: v['text'] for k, v in right['roles'].items()})
+
+
+_PARAGRAPH_LEAD = re.compile(r'[^。！？!?;；:：\n]{1,160}[:：]')
+_REPORTING_TOPIC = re.compile(
+    r'(?:^|[，,]\s*)(?:我们|我們|本公司|本集团|本集團)\s*(?:持续|持續|不断|不斷|继续|繼續|通过|通過|重点|重點|致力于|致力於)'
+    r'|(?:^|,\s*)we\s+(?:continue|focus|work|aim|strive)\b', re.I)
+_SCOPE_LIMIT = re.compile(
+    r'\d|百分之|年度|年末|截至|仅|僅|只|若|如果|除非|否则|否則|不得|不能|不应|不應|不包括|不包含'
+    r'|(?:适用|適用)于|(?:范围|範圍)内|以.+为限|以.+為限|以.+为前提|以.+為前提'
+    r'|\b(?:if|unless|except|within|only|subject to|for the|must|shall|may|not|no|before|after)\b', re.I)
+_CONTEXT_DEPENDENT = re.compile(
+    r'(?:^|[。！？!?;；]\s*)(?:其中|其[他它]|其(?=[\u3400-\u9fff])|这些|這些|该|該|上述|前述|以下'
+    r'|\b(?:they|their|it|its|this|these|that|those|such|the former|the latter)\b)', re.I)
+_DOCUMENT_ACTOR = re.compile(r'我们|我們|本公司|本集团|本集團|\b(?:we|our)\b', re.I)
+
+
+def attach_flat_paragraph_leads(blocks, resolve):
+    """Record the printed lead that opens a run of native plain paragraphs."""
+    active, scope = None, None
+    for block in blocks:
+        if block['role'] in {'page_header', 'page_footer', 'page_number'}:
+            continue
+        if (block['role'] != 'text' or not block.get('content') or block.get('parents')
+                or block.get('native_list_source') or block.get('source_order_known') is False):
+            active, scope = None, None
+            continue
+        source = block['content']['source']
+        if active:
+            first, page = active['source'].get('page'), source.get('page')
+            if block['scope'] != scope or first is not None and page is not None and not 0 <= page - first <= 1:
+                active = None
+        start, end = source['text_span']
+        text = (resolve(source) or '').strip() if end - start <= 161 else ''
+        if _PARAGRAPH_LEAD.fullmatch(text) and any(c.isalpha() for c in text):
+            active, scope = {'text': text, 'source': source}, block['scope']
+        elif active:
+            block['flat_paragraph_lead'] = active
+
+
+def paragraph_parent_evidence(required, actual, fragments):
+    """Match a single explicit list parent to the candidate's visible lead."""
+    from .source_spans import identity_text
+
+    if len(required.get('parents', ())) != 1 or actual.get('parents') or required.get('collection_path'):
+        return None
+    lead = actual.get('flat_paragraph_lead')
+    if (lead and all(part.get('flat_paragraph_lead') == lead for part in fragments)
+            and identity_text(required['parents'][0]) == identity_text(lead['text'])):
+        return lead
+    return None
+
+
+def independent_paragraph_evidence(required, actual, fragments, text):
+    """A reporting topic can change placement without changing the paragraph's facts."""
+    if not text or not required.get('scope') or not _DOCUMENT_ACTOR.search(text) or _CONTEXT_DEPENDENT.search(text):
+        return None
+    if (len(required.get('parents', ())) != 1 or not fragments
+            or any(block.get('collection_path') or block.get('record') or block.get('printed_introduction')
+                   for block in (required, actual, *fragments))):
+        return None
+    parents = actual.get('parents', [])
+    leads = [part.get('flat_paragraph_lead') for part in fragments]
+    if len(parents) > 1 or any(lead != leads[0] for lead in leads):
+        return None
+    active = parents or ([leads[0]['text']] if leads[0] else [])
+    for label in [*required['parents'], *active]:
+        if not (_PARAGRAPH_LEAD.fullmatch(label) and _REPORTING_TOPIC.search(label)) or _SCOPE_LIMIT.search(label):
+            return None
+    return {'method': 'self_contained_prose_under_reporting_topic',
+            'required_parent': required['parents'][0], 'actual_parents': parents, 'actual_lead': leads[0]}
+
+
+_CATEGORY_LABEL = re.compile(r'(?:business )?(?:segment|division|category)|goal|目[標标]|分部|[业業][務务]分部|板[塊块]|'
+                             r'(?:[\u3400-\u9fff]{1,16})?(?:[類类][別别]|[類类]型)', re.I)
+_ROW_IDENTIFIER = re.compile(r'年份|序[号號]|行[号號]|row (?:id|number)|item (?:id|number)|No[.]?', re.I)
+
 _CHANGE_LABEL = re.compile(r'(?:year[ -]on[ -]year|YoY|同比|环比|環比)(?:增长率|增長率|增长|增長|变动|變動)?', re.I)
+
+
+def record_key_label(text):
+    return bool(_CATEGORY_LABEL.fullmatch(text) or _ROW_IDENTIFIER.fullmatch(text))
+
+
+def _printed_record_axis(label, text, label_source, source):
+    from .measurement_evidence import read_measurement_literal
+
+    if label == '年份' and not re.fullmatch(r'[0-9]{4}年?', text):
+        return None
+    identifier = bool(_ROW_IDENTIFIER.fullmatch(label))
+    named = any(c.isalpha() for c in text) and not read_measurement_literal(text)['matched']
+    if not (named or identifier and re.fullmatch(r'[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*', text)):
+        return None
+    return {'role': 'identifier' if identifier else 'category', 'label': label, 'text': text,
+            'label_source': label_source, 'source': source}
 
 
 def list_record_axes(pairs):
     """Read an explicit sibling category, or the metric named beside its relative change."""
-    from .measurement_evidence import read_measurement_literal
     from .three_layer import IDENTITY, QUALIFIER
 
     if len(pairs) < 2 or len({key for key, *_ in pairs}) != len(pairs):
         return {}
-    categories = [p for p in pairs if _CATEGORY_LABEL.fullmatch(p[0])]
+    categories = [p for p in pairs if record_key_label(p[0])]
     if len(categories) == 1:
         label, text, label_source, source = categories[0]
-        if any(c.isalpha() for c in text) and not read_measurement_literal(text)['matched']:
-            axis = {'role': 'category', 'label': label, 'text': text, 'label_source': label_source, 'source': source}
+        if axis := _printed_record_axis(label, text, label_source, source):
             return {key: axis for key, *_ in pairs if key != label}
     if len(pairs) == 2 and not categories:
         for index, (label, *_) in enumerate(pairs):
@@ -123,15 +384,33 @@ def list_record_axes(pairs):
 def grid_record_axis(header, row, field_label):
     from .measurement_evidence import read_measurement_literal
 
-    if not header or not any(c.isalpha() for c in row['text']) or read_measurement_literal(row['text'])['matched']:
+    if not header:
         return None
     label = header['text'].strip()
-    if _CATEGORY_LABEL.fullmatch(label):
-        return {'role': 'category', 'label': label, 'text': row['text'].strip(),
-                'source': row['source'], 'label_source': header['source']}
+    if record_key_label(label):
+        return _printed_record_axis(label, row['text'].strip(), header['source'], row['source'])
+    if not any(c.isalpha() for c in row['text']) or read_measurement_literal(row['text'])['matched']:
+        return None
     if re.fullmatch(r'metric|measure|指标|指標|项目|項目', label, re.I) and _CHANGE_LABEL.fullmatch(field_label):
         return {'role': 'measure', 'text': row['text'].strip(), 'source': row['source']}
     return None
+
+
+def category_record_labels(facts):
+    """Locate printed category/name labels that directly own several distinct fields."""
+    fields, origins = {}, {}
+    for fact in facts:
+        rows = fact.get('row_evidence', [])
+        if not rows or rows[-1].get('role') != 'list_parent':
+            continue
+        row = rows[-1]
+        if not re.fullmatch(r'[\w-]+(?: [\w-]+)* / [\w/-]+(?: [\w/-]+)*', row['text']):
+            continue
+        source = row['source']
+        key = (row['text'], json.dumps(source, sort_keys=True))
+        fields.setdefault(key, set()).add(fact['attribute'])
+        origins[key] = row
+    return [origins[key] for key, attributes in fields.items() if len(attributes) >= 2]
 
 
 def printed_list_ancestors(syntax, position):
@@ -154,7 +433,8 @@ def printed_list_ancestors(syntax, position):
         parents = prior.get('parents', [])
         if len(parents) > depth:
             continue
-        if (prior['kind'] != 'parent_label' or parents != names[:depth] or prior['text'] != names[depth]
+        source_item = prior['kind'] == 'item' and _list_span(layout) is not None
+        if (not (prior['kind'] == 'parent_label' or source_item) or parents != names[:depth] or prior['text'] != names[depth]
                 or not prior.get('source', {}).get('path')):
             break
         chain.append({'role': 'list_parent', 'text': prior['text'], 'source': copy.deepcopy(prior['source'])})
@@ -173,8 +453,14 @@ def _same_stream(first, second):
     a, b = first.get("list_stream"), second.get("list_stream")
     if a is not None or b is not None:
         return bool(a) and a == b
-    path = _block_source(first).get("path")
-    return bool(path) and path == _block_source(second).get("path")
+    return same_printed_stream(_block_source(first), _block_source(second))
+
+
+def same_printed_stream(first, second):
+    """Public Markdown locators identify individual blocks within one physical input page."""
+    p, q = first.get('path'), second.get('path')
+    return bool(p and q and first.get('page') == second.get('page') and (
+        p == q or all(re.fullmatch(r'markdown:L\d+:\d+', name) for name in (p, q))))
 
 
 def _syntax_lines(block):
@@ -245,6 +531,11 @@ def plan_enumeration_scopes(blocks: list[dict[str, Any]], *, selection_end=None)
                    "source": copy.deepcopy(declaration["source"]), "scope": copy.deepcopy(declaration["scope"]),
                    "list_stream": copy.deepcopy(first.get("list_stream")),
                    "list_span": list(span) if span else None, "binding_rule": "actual_parent_path" if explicit else "actual_contiguous_list_span"}
+        groups = _paragraph_groups(blocks, index)
+        if groups:
+            # The collection introduces the groups. Each paragraph supplies
+            # its own actors and dates within that explicitly named group.
+            context['paragraph_groups'] = [g['source'] for g in groups]
         stop = None
         for position, member in enumerate(following, index + 1):
             own = _block_source(member)
@@ -266,6 +557,8 @@ def plan_enumeration_scopes(blocks: list[dict[str, Any]], *, selection_end=None)
                 stop = _boundary("unproved_end", member, natural=False)
                 break
             member_source = _source(own, 0, len(member["text"]))
+            if groups and member_source not in context['paragraph_groups']:
+                continue
             if (declaration.get('role_contract') == 'printed_untimed_person_collection'
                     and re.match(r'[^;；:：]+[;；](?:職位|职位|職務|职务)[:：]', member['text']) is None):
                 _pending(result, 'enumeration_person_member_identity_unresolved', member['text'], member_source)

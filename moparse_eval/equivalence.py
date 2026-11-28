@@ -21,10 +21,14 @@ from .quantity import (
     unit_key,
 )
 
-_PROTECTED = re.compile(r"\d+(?:\.\d+)?|>=|<=|[<>≤≥=≠%‰]|\b(?:gross|net|before|after|not|no|non|without|except|unless|only|"
+_PROTECTED = re.compile(r"\d+(?:\.\d+)?|>=|<=|[<>≤≥=≠%‰]|[-+*/÷×−](?=\s*[(（]\d+[)）])|"
+                        r"\b(?:gross|net|before|after|not|no|non|without|except|unless|only|"
                         r"roa|roe|roic|income|cost|tax|yoy|qoq|usd|rmb|cny|hkd|eur|bps|pp)\b|"
-                        r"毛|净|淨|税前|稅前|税后|稅後|收入|成本|同比|环比|環比|不|未|非|除外|美元|人民币|人民幣", re.I)
+                        r"^[加減减](?=\s*[:：])|毛|净|淨|税前|稅前|税后|稅後|收入|成本|同比|环比|環比|不|未|非|除外|美元|人民币|人民幣", re.I)
 _PERIODS = {"period", "from_period", "to_period", "comparison_period"}
+SELECTION_STATES = {**dict.fromkeys(('√', '✓', '☑'), 'selected'),
+                    **dict.fromkeys(('×', '✗', '☒'), 'unselected'),
+                    **dict.fromkeys(('原表空白', '原表留空'), 'printed_blank')}
 _MONTHS = {name.casefold(): index for index, names in enumerate((
     ("Jan", "January"), ("Feb", "February"), ("Mar", "March"), ("Apr", "April"), ("May",),
     ("Jun", "June"), ("Jul", "July"), ("Aug", "August"), ("Sep", "Sept", "September"),
@@ -95,6 +99,10 @@ def _context_proof(context: dict[str, Any], evidence: dict[str, Any]) -> dict[st
             "independent_checks": valid, "independent_binding": bool(anchor)}
 
 
+def printed_question_key(text):
+    return re.sub(r'(?<=[\u3400-\u9fff])\s+(?=[\u3400-\u9fff])', '', text)
+
+
 def decide_equivalence(required: Any, actual: Any, dimension: str, *, context: dict[str, Any] | None = None,
                        evidence: dict[str, Any] | None = None) -> dict[str, Any]:
     context, evidence = context or {}, evidence or {}
@@ -107,6 +115,15 @@ def decide_equivalence(required: Any, actual: Any, dimension: str, *, context: d
         result.update(equivalent=bool(correct), status=status or ("equivalent" if correct else "mismatch"),
                       rule_id=rule, conflicts=list(conflicts), proof=proof or {})
         return result
+
+    question_origins = context.get("printed_question_sources")
+    if dimension == "attribute" and question_origins:
+        # Preserve every printed word, especially the subject, negation and number.
+        # Only a break between two Han characters is immaterial to this field label.
+        a, b = printed_question_key(a), printed_question_key(b)
+        result["canonical"] = {"required": a, "actual": b}
+        return finish(a == b, "complete_printed_question", conflicts=() if a == b else ("question_wording",),
+                      proof={"label_sources": copy.deepcopy(question_origins)})
 
     if dimension == "structure":
         if isinstance(required, dict) and isinstance(actual, dict):
@@ -203,8 +220,8 @@ def decide_equivalence(required: Any, actual: Any, dimension: str, *, context: d
                           proof={"required_basis": first_basis, "actual_basis": second_basis,
                                  "start_inferred": False, "fiscal_year_inferred": False})
     elif dimension in _PERIODS:
-        a = a.removesuffix("年") if isinstance(a, str) and re.fullmatch(r"(?:19|20)\d{2}年?", a) else a
-        b = b.removesuffix("年") if isinstance(b, str) and re.fullmatch(r"(?:19|20)\d{2}年?", b) else b
+        a = a[:4] if isinstance(a, str) and re.fullmatch(r"(?:19|20)\d{2}(?:\s*年)?", a) else a
+        b = b[:4] if isinstance(b, str) and re.fullmatch(r"(?:19|20)\d{2}(?:\s*年)?", b) else b
         first_date, second_date = _calendar_day(a), _calendar_day(b)
         if first_date[0] or second_date[0]:
             if first_date == (True, None) or second_date == (True, None):
@@ -218,10 +235,9 @@ def decide_equivalence(required: Any, actual: Any, dimension: str, *, context: d
         if first is not None and second is not None:
             a, b = ratio(first), ratio(second)
     elif dimension == 'selection_state':
-        marks = {**dict.fromkeys(['√', '✓', '☑'], 'selected'), **dict.fromkeys(['×', '✗', '☒'], 'unselected')}
-        if required not in marks or actual not in marks:
+        if required not in SELECTION_STATES or actual not in SELECTION_STATES:
             return finish(False, 'undeclared_selection_mark', status='unresolved', conflicts=['selection_state'])
-        a, b = marks[required], marks[actual]
+        a, b = SELECTION_STATES[required], SELECTION_STATES[actual]
     result["canonical"] = {"required": a, "actual": b}
     if a == b:
         return finish(True, "declared_role_spelling" if required != actual and dimension in {"label", "attribute", "action"} else "exact_canonical_literal")

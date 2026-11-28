@@ -119,7 +119,7 @@ terms = """
 1508|I|Final Redemption Amount~principal amount or such other amount~relevant Pricing Supplement
 """
 bond_lines = {int(line): rest for row in terms.strip().splitlines() for line, rest in [row.split('|', 1)]}
-for first, last, condition, convention in [
+for first, _last, condition, convention in [
         (1467, 1477, '(v)', '“30/360”'), (1478, 1488, '(vi)', '“30E/360” or “Eurobond Basis”'),
         (1489, 1499, '(vii)', '“30E/360 (ISDA)”')]:
     wording = f'{condition} if {convention} is so specified, the number of days in the Calculation Period divided by 360, calculated on a formula basis as follows:'
@@ -297,3 +297,42 @@ for first, name, description, mitigations in [
 REVIEW_ASSERTIONS[RISK] = ('complex-hkex-2024-annual', list(range(112, 118)),
     [(3445, 3459), (3461, 3478), (3480, 3492), (3494, 3534), (3535, 3563), (3564, 3589)],
     '\n'.join(f'{line}|{risk_lines[line]}' for line in sorted(risk_lines)))
+
+TRANSFER = 'tencent-title-transfer-status-p115-117'
+REVIEW_ASSERTIONS[TRANSFER] = (
+    'complex-tencent-2025-bond-programme', [115, 116, 117], [(1602, 1621), (1622, 1629), (1630, 1638)], """
+1602|I|Voting Stock~all classes of Capital Stock~then outstanding and normally entitled to vote~directors, managers or trustees
+1603|I|Zero Coupon Note~specified as such in the relevant Pricing Supplement
+1605|H3|(b) Interpretation
+1607|P|In these Conditions:
+1609|I|if the Notes are Zero Coupon Notes~Coupons and Couponholders are not applicable
+1610|I|if Talons are specified~at the time of issue~Coupons shall be deemed to include references to Talons
+1611|I|if Talons are not specified~at the time of issue~references to Talons are not applicable
+1612|I|principal~Redemption Amount~premium payable~in each case~Additional Amounts~Condition 13 (Taxation)
+1613|I|interest~any Additional Amounts~in the nature of interest
+1614|I|outstanding~in accordance with the Trust Deed
+1615|I|Condition 2(a)~gives no such meaning~not applicable~not applicable to the Notes
+1616|I|Trust Deed or the Agency Agreement~as amended and/or supplemented up to and including the Issue Date
+1618|H2|3. Form, Denomination, Title and Transfer
+1620|I|Bearer Notes~if specified~will not be exchangeable~TEFRA D~Temporary Global Note~certification of non-U.S. beneficial ownership
+1621|I|Title to Bearer Notes~will pass by delivery~Noteholder~Couponholder
+1622|I|Registered Notes~minimum denomination~higher integral multiples of a smaller amount
+1623|I|Title to Registered Notes~register outside the United Kingdom~numbered serially~identifying number~joint holding, the first named
+1624|I|Ownership~except as otherwise required by law~absolute owner~other than the endorsed form of transfer~Contracts (Rights of Third Parties) Act 1999
+1625|I|Transfers of Registered Notes~Subject to paragraphs (i)~and (j)~upon surrender~prove the title of the transferor~may not be transferred unless~Specified Denominations~issued to the transferor
+1626|I|Within five business days~like principal amount~at the request and risk~uninsured first class mail~airmail if overseas~commercial banks are open~foreign currencies
+1627|I|No charge~without charge~indemnity by the transferor~any tax or other duty
+1628|I|(i) Closed periods: Noteholders may not require transfers to be registered:
+1629|I|(i) during the period of 15 days ending on the due date~principal or interest~Registered Notes
+1630|I|(ii) during the period of 15 days~by the Issuer at its option~Condition 10(b)~Condition 10(c)
+1631|I|(iii) after a Put Option Notice has been delivered~Condition 10(e)~Condition 10(f)~Triggering Event
+1632|I|Regulations concerning transfers and registration~prior written approval of the relevant Registrar~free of charge~requests in writing
+1634|P|Notwithstanding~Euroclear~Clearstream~DTC~CMU Service~other than Euroclear~save in the case of manifest error~for all purposes other than with respect to the payment of principal or interest~registered holder~only in accordance with the rules and procedures~additional or alternative clearing system
+1636|H2|4. Status
+1638|P|direct, general, unsecured, unconditional and unsubordinated~(i) equally~(ii) at least equally~mandatory and of general application~(iii) senior in right of payment~(iv) be effectively subordinated~to the extent of the value~(v) be structurally subordinated~Controlled Entities
+""")
+for line in (1629, 1630, 1631):
+    REVIEW_SOURCE_OVERRIDES[TRANSFER, line] = {'parent_lines': [1628]}
+REVIEW_ORDERED_SOURCE_GROUPS = {
+    TRANSFER: [(1629, 1631, 'Three printed transfer restrictions in order under the same closed-period prohibition.')],
+}

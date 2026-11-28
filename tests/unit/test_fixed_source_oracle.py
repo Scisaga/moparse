@@ -4,9 +4,10 @@ from copy import deepcopy
 
 import pytest
 
-from moparse_eval.document_ast_comparison import _original_content_sources
+from moparse_eval.document_requirements import _original_content_sources
 from moparse_eval.requirement_graph import compile_requirement_graph, validate_requirement_graph
 from tests.unit.test_cjk_circumstance_contract import authored
+from tests.validation.lite_printed_paragraph_checks import paragraph_assertions
 from tests.validation.lite_source_oracle import (
     _check_directory_source,
     check_fixed_source_graph,
@@ -40,6 +41,29 @@ def test_substantive_source_assertions_execute_before_derived_ids_are_bound(tmp_
     case = next(c for c in cases if c['case_id'].endswith('L7'))
     assert case['actual']['typed_facts'] == [('', '事务所', '远海', {})]
     assert case['requirement_ids'] and case['obligation_ids']
+
+
+@pytest.mark.parametrize('damage', ['swapped_title', 'wrong_parent', 'lost_body', 'wrong_field'])
+def test_printed_paragraph_assertions_reject_changed_graph_invented_in_isolation(tmp_path, damage):
+    text = ('## 目录\n\n- 第一章 海运：1。\n  - 仓储：3。\n- 第二章 陆运：19。\n\n'
+            '## 备注\n\n说明完整保留。\n\nAC = active counter; DC = dry cell.')
+    original = authored(tmp_path, text)
+    assertions = paragraph_assertions(original)
+    graph = compile_requirement_graph(original, comparison_contract='document_ast')
+    check_fixed_source_graph(graph, original, assertions)
+    facts = [n for n in graph['nodes'] if n['id'] in graph['comparison_coverage']['retained_semantic_requirements']['B']]
+    if damage in {'swapped_title', 'wrong_parent'}:
+        child = next(f for f in facts if f.get('subject') == '仓储')
+        if damage == 'swapped_title':
+            child['value_source']['text_span'] = [0, 1]
+        else:
+            child['identity_facets']['toc_parent'] = ['第二章 陆运']
+    elif damage == 'wrong_field':
+        next(f for f in facts if f['attribute'] == 'AC')['value'] = 'dry cell.'
+    else:
+        next(b for b in graph['document_ast']['children'] if b['source']['lines'] == [9, 9])['content']['children'].pop()
+    with pytest.raises((AssertionError, ValueError)):
+        check_fixed_source_graph(graph, original, assertions)
 
 
 @pytest.mark.parametrize('mutation', ['leaf', 'scope', 'typed_value', 'typed_scope', 'typed_delete',
@@ -257,7 +281,6 @@ def test_multiline_source_owns_actual_raw_interior_rows_without_borrowing_a_neig
 def test_all_handwritten_modules_are_bound_without_replacing_historical_batches(tmp_path):
     from tests.validation import lite_fixed_source_assertions as historical
     from tests.validation.lite_source_oracle import (
-        CONTROLLED_REVIEW_MODULES,
         REVIEW_MODULES,
         STAGE3_MODULES,
         STAGE4_MODULES,
@@ -276,6 +299,27 @@ def test_all_handwritten_modules_are_bound_without_replacing_historical_batches(
         'pingan-business-highlights-p012-013',
         'pingan-health-senior-care-p025-030',
         'spdb-cover-declaration-p001-002',
+        'huaweitech-metro-p016-019',
+        'iea-outlook-computing-rating-table-p062-070',
+        'tencent-title-transfer-status-p115-117',
+        'hkex-audit-committee-p109-111',
+        'hkex-quarterly-results-p074',
+        'huawei-financial-summary-p007',
+        'bis-economic-review-p022-025',
+        'tencent-issuer-summary-p024-026',
+        'huawei-address-p004-005',
+        'huawei-chairman-p008-010',
+        'huawei-industry-trends-p011-013',
+        'huawei-progress-p006',
+        'huawei-vision-p015-016',
+        'pboc-overview-p004-006',
+        'huawei-automotive-p047',
+        'wuliangye-litigation-ruling-p001-002',
+        'vanke-interest-p001-002',
+        'spdb-acquisition-approval-p001-002',
+        'huaweitech-editorial-spread-p002',
+        'vanke-sales-projects-p001',
+        'vanke-acquisition-guarantee-p001-002',
     }
     assert delivery_ids <= catalogue['review_ids']
     assert len(catalogue['review_ids'] - delivery_ids) == 23
@@ -287,7 +331,8 @@ def test_all_handwritten_modules_are_bound_without_replacing_historical_batches(
     assert len(historical_ids) + 3 == 63
     assert (historical.ASSERTIONS, historical.ADDITIONAL_ASSERTIONS) == before
     paths = ['tests/validation/lite_fixed_source_assertions.py']
-    paths += [name.replace('.', '/') + '.py' for name in (*REVIEW_MODULES, *STAGE3_MODULES, *STAGE4_MODULES, *STAGE5_MODULES, *CONTROLLED_REVIEW_MODULES)]
+    modules = (*REVIEW_MODULES, *STAGE3_MODULES, *STAGE4_MODULES, *STAGE5_MODULES)
+    paths.extend(name.replace('.', '/') + '.py' for name in modules)
     for name in paths:
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -356,43 +401,3 @@ def test_independent_binding_override_preserves_the_required_subject_attachment(
     changed['relations'] = [edge for edge in changed['relations'] if edge['type'] != 'narrative_prepositional_attachment']
     with pytest.raises(AssertionError, match='independently required relation'):
         check_fixed_source_graph(changed, original, expected)
-
-
-def test_whole_content_owns_the_only_vote_for_its_statement_parent_scope(tmp_path):
-    from moparse_eval.expected_report import validate_evidence
-    from moparse_eval.requirement_graph import evaluation_projection
-    from moparse_eval.three_layer import grade_layers, read_candidate_markdown
-
-    text = 'The archive retains security code 004721 for the retired issue.'
-    graph, original, expected = representation_sample(tmp_path, text, policy='content')
-    assert not graph['comparison_coverage']['retained_semantic_requirements']['B']
-    assert graph['source_form_requirements'][0]['source']['text_span'] == [0, len(text)]
-    assert all(case['status'] == 'passed' for case in check_fixed_source_graph(graph, original, expected))
-    assert not graph['comparison_coverage']['retained_semantic_requirements']['L']
-    [owner] = graph['comparison_coverage']['content_relation_ownership']
-    assert owner['relation'] == 'statement_parent_scope'
-    assert owner['owners'][0]['counted_relation_id'] == 'L:content:0'
-    assert any(e['id'] == owner['analysis_relation_id'] for e in graph['relations'])
-    required = evaluation_projection(graph)
-    score = grade_layers(required, read_candidate_markdown('# 范围\n\n' + text, sample_id=required['sample_id']))
-    assert score['layers']['B']['denominator'] == score['layers']['L']['denominator'] == 1
-    assert [r['id'] for r in score['outcomes'] if r['layer'] == 'L'] == ['L:content:0']
-    assert score['layers']['L']['numerator'] == 1
-    validate_evidence(score)
-
-
-def test_injected_duplicate_parent_scope_is_still_rejected(tmp_path):
-    from moparse_eval.requirement_graph import evaluation_projection
-    from moparse_eval.three_layer import grade_layers, read_candidate_markdown
-
-    text = 'The archive retains security code 004721 for the retired issue.'
-    graph, original, expected = representation_sample(tmp_path, text, policy='content')
-    duplicate = graph['comparison_coverage']['content_relation_ownership'][0]['analysis_relation_id']
-    graph['comparison_coverage']['retained_semantic_requirements']['L'].append(duplicate)
-    with pytest.raises(AssertionError, match='duplicate statement parent-scope responsibility'):
-        check_fixed_source_graph(graph, original, expected)
-    with pytest.raises(ValueError, match='comparison responsibility coverage'):
-        validate_requirement_graph(graph, expected=original)
-    required = evaluation_projection(graph)
-    with pytest.raises(ValueError, match='fixed comparison responsibility'):
-        grade_layers(required, read_candidate_markdown('# 范围\n\n' + text, sample_id=required['sample_id']))

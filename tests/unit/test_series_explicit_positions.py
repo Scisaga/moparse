@@ -102,6 +102,28 @@ def test_an_ordinary_slash_label_is_not_erased_as_a_unit_declaration():
                                   ("Assets / liabilities", "11", {"period": "2027"})]
 
 
+@pytest.mark.parametrize("notes, bound", [
+    ("1. Includes fees\n2. Maximum in the year", True),
+    ("1. Includes fees", False),
+    ("## Another schedule\n\n1. Includes fees\n2. Maximum in the year", False),
+])
+def test_superscript_needs_its_own_adjacent_numbered_note(notes, bound):
+    from moparse_eval.expected_readback import markdown_observation
+    from moparse_eval.three_layer import read_candidate
+
+    text = "- Cash: 2028:17²; 2027:11\n- Fees: 2028:8; 2027:6\n\n" + notes
+    observation = markdown_observation(text, sample_id="printed-note", pipeline="fixture", pages=[1])
+    for graph in (compile_markdown(text, sample_id="printed-note"), read_candidate(observation)):
+        assert any(f["value"] == "11" and f["qualifiers"]["period"] == "2027" for f in graph["business"])
+        marked = [f for f in graph["business"] if f["value"] == "17"]
+        assert len(marked) == int(bound)
+        if marked:
+            evidence = marked[0]["role_basis"]["note_reference"]
+            assert evidence["mark"] == "²" and evidence["source"]["text_span"] == [13, 14]
+            assert evidence["note"]["text"] == "Maximum in the year"
+            assert evidence["note"]["marker"] == "2" and evidence["note"]["source"]["lines"] == [5, 5]
+
+
 def test_public_source_graph_keeps_the_explicit_quarter_and_total_roles_without_scoring():
     raw = "Fees / $m: Q1 2028:17; Total 2028:999."
     graph = compile_markdown(raw, sample_id="invented-series-source-entry")

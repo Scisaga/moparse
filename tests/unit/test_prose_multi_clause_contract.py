@@ -4,9 +4,7 @@ from copy import deepcopy
 
 import pytest
 
-from moparse_eval.expected_readback import markdown_observation
 from moparse_eval.prose_requirements import read_prose_requirements
-from moparse_eval.three_layer import compile_markdown, grade_layers, read_candidate
 
 SOURCE = {"path": "<invented-multiple-clauses>", "lines": [7, 7]}
 COMPOUND = [
@@ -163,29 +161,3 @@ def test_purpose_plus_one_tail_condition_is_the_existing_distinct_supported_path
     ]
     assert_modal_role_bindings(result, text, source)
     assert len(result["relations"]) == 4
-
-
-@pytest.mark.parametrize("text", [COMPOUND[index][0] for index in (0, 3, 5)])
-def test_final_markdown_public_entry_keeps_full_t_and_blocks_b_l_despite_another_answered_identity(text):
-    markdown = "# Policy\n\nName: Anchor\n\n" + text
-    requirements = compile_markdown(markdown, sample_id="invented-multiple-clauses")
-    observation = markdown_observation(markdown, sample_id="invented-multiple-clauses", pipeline="P07", pages=[1])
-    candidate = read_candidate(observation)
-    for graph in (requirements, candidate):
-        assert [(fact["attribute"], fact["value"], fact["role"]) for fact in graph["business"]] == [
-            ("Name", "Anchor", "identity")]
-        assert text in [atom["text"] for atom in graph["text"]]
-        [pending] = [item for item in graph["pending_requirements"] if item.get("text") == text
-                     and set(item.get("layers", [])) >= {"B", "L"}]
-        assert pending["source"]["text_span"] == [0, len(text)]
-        clauses = next(clauses for printed, clauses in COMPOUND if printed == text)
-        wanted = [expected_fragment(text, pending["source"], *clause) for clause in clauses]
-        assert [{key: item[key].replace("_", " ") if key == "operator" else item[key]
-                 for key in ("operator", "text", "source", "operator_source")}
-                for item in pending["fragments"]] == [
-            {key: item[key] for key in ("operator", "text", "source", "operator_source")} for item in wanted]
-    score = grade_layers(requirements, candidate)
-    assert score["publishable"] is False and score["score"] is None
-    assert score["layers"]["T"]["score"] == 100
-    assert score["layers"]["B"]["complete"] is score["layers"]["L"]["complete"] is False
-    assert score["layers"]["B"]["score"] is score["layers"]["L"]["score"] is None

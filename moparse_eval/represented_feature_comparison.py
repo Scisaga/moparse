@@ -260,7 +260,7 @@ def _check_quoted_roles(graph, resolve):
             "comparison_owner": "source_closed_nominal_ast_and_grade_relations", "business_votes_added": 0}
 
 
-def _measurement_sources(graph):
+def _measurement_sources(graph, resolve):
     from .cjk_circumstances import measurement_spans
     from .cjk_narrative_requirements import join_following_explanations
     from .prose_requirements import _sentence_spans
@@ -296,6 +296,20 @@ def _measurement_sources(graph):
             readback = read_cjk_measurements(text[start:end], origin, scope=item.get("scope", []))
             if item.get('kind') == 'field_body':
                 frame = frames.get(_key(source))
+                label_identical = frame and (frame['label'], frame['label_source']) == (
+                    item.get('printed_label'), item.get('label_source'))
+                if not label_identical and (container := item.get('field_container_source')):
+                    # A content owner may have taken the first sentence. Reconstruct the
+                    # original field from its own immutable text before binding the rest.
+                    locator = {k: v for k, v in source.items() if k != 'text_span'}
+                    same = locator == {k: v for k, v in container.items() if k != 'text_span'}
+                    raw = resolve(container) if same else None
+                    frame = plan_field_body(raw, container) if raw else None
+                    if frame:
+                        a, b = frame['body_source']['text_span']
+                        x, y = source['text_span']
+                        if not a <= x < y <= b or frame['body'][x - a:y - a] != text:
+                            frame = None
                 if frame is None or item.get('printed_label') != frame['label'] or item.get('label_source') != frame['label_source']:
                     raise ValueError('measurement body lost its independently printed field owner')
                 _bind_field_body(readback, frame['label'], frame['label_source'])
@@ -371,7 +385,7 @@ def represented_feature_checks(graph, resolve):
     discovered = _reference_sources(graph)
     planned = plan_from_syntax(graph.get("syntax", []))
     compositions = _composition_sources(graph)
-    measurements = _measurement_sources(graph)
+    measurements = _measurement_sources(graph, resolve)
     features = declared & REPRESENTED_FEATURES
     from .financial_group_context import read_financial_summary_intro, validate_financial_summaries
 

@@ -129,7 +129,8 @@ def _document_acceptance(index, graphs, evidence):
 
 def validate_expected_structure_gate(validation: dict[str, Any], software_id: str, *,
                                      scope: set[str] | None = None,
-                                     expected_by_sample: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+                                     expected_by_sample: dict[str, dict[str, Any]] | None = None,
+                                     accepted_projections: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
     """Load same-source, complete requirements and independently recorded cases.
 
     These checks establish artifact binding and reject known incomplete or stale
@@ -239,6 +240,12 @@ def validate_expected_structure_gate(validation: dict[str, Any], software_id: st
             _fail(f"independent {purpose} evidence is missing required semantic counterexamples")
     if contract == "document_ast":
         _document_acceptance(index, graphs, loaded_evidence)
+    if accepted_projections is not None:
+        from .requirement_graph import evaluation_projection
+
+        # Publish these objects to the caller only after all same-source and
+        # independent checks pass. They are the exact graphs already validated.
+        accepted_projections.update({sample: evaluation_projection(graph) for sample, graph in graphs.items()})
     return index
 
 

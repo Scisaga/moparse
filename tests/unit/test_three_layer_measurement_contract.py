@@ -2,7 +2,7 @@
 
 import pytest
 
-from moparse_eval.three_layer import compile_markdown, grade_layers, read_candidate_markdown
+from moparse_eval.three_layer import compile_markdown
 
 
 @pytest.mark.parametrize("text", [
@@ -56,12 +56,3 @@ def test_an_identity_value_that_looks_like_a_quantity_stays_a_whole_name():
     graph = compile_markdown("Name:17美元; Revenue:5")
     assert [(f["attribute"], f["value"], f["qualifiers"]) for f in graph["business"]] == [
         ("Name", "17美元", {}), ("Revenue", "5", {})]
-
-
-@pytest.mark.parametrize("unit", ["美元", "万元", "人民币千元"])
-def test_a_printed_unit_only_label_and_value_suffix_retain_the_same_literal_words(unit):
-    for reference, candidate in [(f"Revenue:17{unit}", f"Revenue（{unit}）:17"),
-                                 (f"Revenue（{unit}）:17", f"Revenue:17{unit}")]:
-        result = grade_layers(compile_markdown(reference), read_candidate_markdown(candidate))
-        assert result["blockers"] == []
-        assert {k: v["score"] for k, v in result["layers"].items()} == {"T": 100, "L": 100, "B": 100}

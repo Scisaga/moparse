@@ -156,7 +156,7 @@ def test_unit_characters_inside_a_complete_business_name_remain_unchanged():
 
 @pytest.mark.parametrize("text,reason", [
     ("Revenue：2027年17、60%；2026年11、55%", "series_value_roles_unsupported"),
-    ("Conversion：2027年1噸約7.25桶；2026年1噸約7.26桶", "series_compound_measurement_unsupported"),
+    ("Conversion：2027年1噸約7.25桶或8桶；2026年1噸約7.26桶或9桶", "series_compound_measurement_unsupported"),
     ("Revenue：2027年末余额17、月均余额11", "series_value_roles_unsupported"),
     ("Revenue：一季度17；二季度11", "series_nonannual_period_unsupported"),
 ])
@@ -166,6 +166,18 @@ def test_multiple_roles_or_nonannual_axes_are_not_guessed_from_value_order(text,
     assert result["facts"] == []
     assert result["blockers"][0]["reason"] == reason
     assert result["pending_requirements"]
+
+
+def test_a_printed_conversion_keeps_both_measures_the_operator_and_their_spans():
+    text = '折算：2028年2吨约15桶；2026年1吨约7桶。'
+    result = read_series_requirements(text, SOURCE)
+    assert result['text_projection_complete'] and not result['blockers']
+    for field, expected in zip(result['facts'], [('2028年', '2', '15'), ('2026年', '1', '7')], strict=True):
+        year, operand, value = expected
+        assert field['value'] == text[slice(*field['value_source']['text_span'])] == value
+        assert field['qualifiers'] == {'period': year, 'conversion_input': operand, 'conversion_input_unit': '吨',
+                                       'conversion_operator': '约', 'unit': '桶'}
+        assert {k: text[slice(*s['text_span'])] for k, s in field['qualifier_sources'].items()} == field['qualifiers']
 
 
 def test_missing_metric_keeps_an_explicit_requirement_pending_without_a_none_attribute_fact():

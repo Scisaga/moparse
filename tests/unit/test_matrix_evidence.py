@@ -42,6 +42,38 @@ def read(cells, **kwargs):
     return read_matrix(cells, source={"path": "#/invented/table"}, **kwargs)
 
 
+@pytest.mark.parametrize("declared", [True, False])
+def test_dated_amounts_read_their_own_unit_corner_and_separate_note(declared):
+    rows = [
+        [" （人民币万元） ", "附注", "2027年", "2026年"],
+        ["设备销售", "12", "75", "51"],
+        ["维护成本", "", "(17)", "(19)"],
+        ["利率", "", "4%", "3%"],
+        ["", "", "58", "32"],
+    ]
+    def parse(contents):
+        return read([cell(text, r, c, column=declared and r == 0 and c > 0,
+                          header=declared and r > 0 and c == 0)
+                     for r, row in enumerate(contents) for c, text in enumerate(row)])["facts"]
+
+    facts = {(f["attribute"], f["qualifiers"].get("period")): f for f in parse(rows)}
+    first = facts["设备销售", "2027年"]
+    assert first["qualifiers"] == {"unit": "人民币万元", "currency": "人民币", "note": "12", "period": "2027年"}
+    assert first["qualifier_sources"]["unit"]["cell"] == "cell:0:0"
+    assert first["qualifier_sources"]["unit"]["text_span"] == [2, 7]
+    assert first["qualifier_sources"]["currency"]["text_span"] == [2, 5]
+    assert facts["维护成本", "2026年"]["value"] == "(19)"
+    assert "note" not in facts["维护成本", "2026年"]["qualifiers"]
+    assert facts["利率", "2027年"]["qualifiers"]["unit"] == "%"
+    assert "currency" not in facts["利率", "2027年"]["qualifiers"]
+    assert all(f["value"] not in {"58", "32"} for f in facts.values())
+    changed = deepcopy(rows)
+    changed[0][0] = "（人民币万"
+    assert all("currency" not in f["qualifiers"] for f in parse(changed))
+    replaced = rows + [["（USD millions）", "附注", "2025年", ""], ["配件销售", "", "7", ""]]
+    assert all(f["qualifiers"].get("unit") != "人民币万元" for f in parse(replaced) if f["value"] == "7")
+
+
 @pytest.mark.parametrize("references", [False, True])
 def test_five_independent_measurements_bind_to_two_axes_and_group(references):
     inputs = five_fields(reference_ids=references)
@@ -556,3 +588,144 @@ def test_comparison_inherits_only_a_basis_proven_on_both_of_its_actual_period_so
     result = read(without_prior_basis)
     change = next(f for f in result["facts"] if f["attribute"] == "金額同比變動")
     assert "period_basis" not in change["qualifiers"]
+
+
+def test_wrapped_dates_and_printed_empty_metric_retain_separate_sources():
+    rows = [['（人民币万元）','附注','2028年\r\n12月31日','2027年\r\n12月31日'],
+            ['设备款','','(38)','19'],['加工费','','10','4'],['','','(28)','23']]
+    def parse(values):
+        return read([cell(text, r, c, column=(r==0 and c>0), header=(r>0 and c==0))
+                     for r,row in enumerate(values) for c,text in enumerate(row)])
+    result = parse(rows)
+    facts = result['facts']
+    assert {(f['attribute'], f['value'], f['qualifiers']['period']) for f in facts} == {
+        ('设备款','(38)',rows[0][2]),('设备款','19',rows[0][3]),('加工费','10',rows[0][2]),('加工费','4',rows[0][3])}
+    assert all(f['qualifier_sources']['period']['cell'] == 'cell:0:'+str(f['source']['col']) for f in facts)
+    unknown = [i for i in result['issues'] if i['reason']=='matrix_printed_row_label_empty']
+    assert len(unknown) == 2 and not result['blockers']
+    assert all(i['binding_scope']['blank_label']['source']['cell']=='cell:3:0' for i in unknown)
+    changed = deepcopy(rows)
+    changed[0][0] = '（人民币万'
+    assert all('unit' not in f['qualifiers'] for f in parse(changed)['facts'])
+    changed[0][3] = '2027年\r\n2月31日'
+    invalid = [f for f in parse(changed)['facts'] if f['source']['col'] == 3]
+    assert invalid and all(f['qualifiers']['period'] == changed[0][3] and
+                           f['qualifier_provenance']['period']['calendar_valid'] is False for f in invalid)
+
+
+def test_printed_property_axis_keeps_row_names_when_only_some_years_can_be_read():
+    from moparse_eval.equivalence import decide_equivalence
+    from moparse_eval.period_evidence import read_period_label
+
+    raw_date = '2028 年 12 月 31 日'
+    raw_year = '2027 年'
+    damaged = '026 年 12 月 31 日'
+    items = [['项 目', raw_date, raw_year, damaged],
+             ['维修费', '13', '8', '6'], ['设备款', '55', '45', '7']]
+    grid = [cell(text, row, col, column=row == 0)
+            for row, band in enumerate(items) for col, text in enumerate(band)]
+    original = deepcopy(grid)
+    result = read(grid)
+    assert grid == original and not result['blockers']
+    facts = {fact['value']: fact for fact in result['facts']}
+    for value, row, col in [('13', 1, 1), ('45', 2, 2)]:
+        fact = facts[value]
+        assert (fact['attribute'], fact['qualifiers']['period']) == (items[row][0], items[0][col])
+        assert fact['qualifier_sources']['period']['cell'] == f'cell:0:{col}'
+    assert facts['6']['subject'] == '维修费' and facts['6']['attribute'] == damaged
+    assert 'period' not in facts['6']['qualifiers']
+    assert decide_equivalence(raw_year, '2027年', 'period')['equivalent']
+    assert decide_equivalence(raw_date, '2028-12-31', 'period')['equivalent']
+    assert not decide_equivalence(damaged, '2026-12-31', 'period')['equivalent']
+    assert not read_period_label('20 28 年', in_cell=True)['matched']
+    origins = read_period_label('  ' + raw_date, {'text_span': [20, 20 + len(raw_date) + 2]}, in_cell=True)
+    assert origins['qualifier_sources']['period']['text_span'] == [22, 22 + len(raw_date)]
+
+
+def test_headerless_quantities_retain_each_value_and_never_borrow_the_preceding_year():
+    records = [cell('应收款', 0, 0), cell('12', 0, 1), cell('5%', 0, 2),
+               cell('调整：', 1, 0, cs=3),
+               cell('预收款', 2, 0), cell('8', 2, 1), cell('(3%)', 2, 2)]
+    result = read(records)
+    issue, = result['issues']
+    assert result['complete'] and not result['facts'] and not result['blockers']
+    assert issue['category'] == 'candidate_ambiguity'
+    assert [(r['label']['text'], [v['text'] for v in r['values']])
+            for r in issue['binding_scope']['rows']] == [('应收款',['12','5%']),('预收款',['8','(3%)'])]
+    assert issue['binding_scope']['section'][0]['source']['cell'] == 'cell:1:0'
+    assert [s['cell'] for s in issue['affected_data_sources']] == ['cell:0:1','cell:0:2','cell:2:1','cell:2:2']
+    labelled = [cell('项 目',0,0),cell('2028年',0,1),cell('2027年',0,2),
+                cell('应收款',1,0),cell('12',1,1),cell('5',1,2),
+                cell('预收款',2,0),cell('8',2,1),cell('3',2,2)]
+    got = read(labelled)
+    assert all(f['qualifiers']['period'] in {'2028年','2027年'} for f in got['facts']) and len(got['facts']) == 4
+    changed = deepcopy(records)
+    changed[1]['native_attributes'] = {'headers':'unknown-id'}
+    assert not any(i['reason'] == issue['reason'] for i in read(changed)['issues'])
+
+
+def test_contact_fields_follow_column_spans_and_leave_an_unrelated_prefix_unresolved():
+    data = [cell('股票代码',0,0),cell('00108',0,1,cs=4),cell('联系人和联系方式',1,0),
+            cell('运营主管',1,1,cs=2),cell('项目代表',1,3,cs=2)]
+    for n, values in enumerate([['姓 名','林华','王敏'],['电话','01235','06321'],['传 真','0132','0132']],2):
+        data.extend([cell(values[0],n,0),cell(values[1],n,1,cs=2),cell(values[2],n,3,cs=2)])
+    facts=read(data)['facts']
+    assert [(f['subject'],f['value'],f['row_evidence'][0]['source']['col']) for f in facts if f['attribute']=='电话'] == [('运营主管','01235',1),('项目代表','06321',3)]
+    assert any(f['attribute']=='股票代码' and f['value']=='00108' and f['source']['row']==0 for f in facts)
+    assert {f['attribute']:f['value'] for f in facts if f['attribute'] in {'运营主管','项目代表'}} == {'运营主管':'林华','项目代表':'王敏'}
+    unknown = deepcopy(data)
+    unknown[0]['text'] = '未经界定'
+    assert any(i['reason']=='matrix_prefix_roles_unproven' for i in read(unknown)['blockers'])
+    bad = deepcopy(data)
+    bad[-1]['col_span'] = 1
+    assert not any(f['subject']=='项目代表' and f['attribute']=='传 真' for f in read(bad)['facts'])
+
+
+def test_literal_export_newline_in_comparison_header_is_not_a_year_pair():
+    from moparse_eval.series_requirements import printed_comparison_basis
+    header=r'本年同比\n增减'
+    source={'path':'native/col','text_span':[9,9+len(header)]}
+    proof=printed_comparison_basis(header,source)
+    a,b=proof['source']['text_span']
+    assert header[a-9:b-9]==proof['text'] and '同比' in proof['text']
+    assert not {'from_period','to_period'} & proof.keys()
+    assert not printed_comparison_basis(header.replace(r'\n','另项'),source)
+
+
+def test_native_continuation_needs_both_physical_table_endpoints_and_the_source_flag():
+    from moparse_eval.native_relations import explicit_table_continuation
+    obs={'pages':[],'native_table_declarations':[],'native_containers':[]}
+    for n in (1,2):
+        container,body=f'table-{n}',f'body-{n}'
+        obs['native_table_declarations'].append({'table_id':container,'document_path':'d','native_path':f't/{n}',
+            'document_table_path':f'd/{n}', 'status':'linked' if n==2 else 'original',
+            'continues_prev':n==2,'previous_table_id':'table-1' if n==2 else None})
+        obs['native_containers'].append({'id':container,'native_path':f't/{n}','native_children':[body],
+                                        'provenance_pages':[n],'label':'table'})
+        obs['pages'].append({'page':n,'blocks':[{'id':body,'cells':[cell('仅本表',0,0)]}]})
+    edge={'type':'continues','source':'table-1','target':'table-2','native_path':'t/2/continues_prev',
+          'source_native_path':'d/1','target_native_path':'d/2'}
+    proof=explicit_table_continuation(obs,edge)
+    assert [(p['page'],p['block']) for p in proof['tables']]==[(1,'body-1'),(2,'body-2')]
+    assert not {'period','currency','unit'} & proof.keys()
+    assert not explicit_table_continuation(obs,{**edge,'source_native_path':'d/3'})
+    obs['native_table_declarations'][1]['continues_prev']=False
+    assert not explicit_table_continuation(obs,edge)
+
+
+def test_year_columns_and_change_keep_their_own_measurement_and_offsets():
+    rows = [['', '2026\r\n$m', '2025\nUSD millions', 'Change'],
+            ['Delivery', '17', '11', '9%'], ['Production', '22', '15', '6%']]
+    cells = [cell(value, r, c, column=r == 0) for r, row in enumerate(rows) for c, value in enumerate(row)]
+    output = read(cells)
+    fields = {f['value']: f for f in output['facts']}
+    for value, header, expected in [('17', 1, '$m'), ('11', 2, 'USD millions')]:
+        field = fields[value]
+        assert field['attribute'] == 'Delivery'
+        assert field['qualifiers']['unit'] == expected
+        origin = field['qualifier_sources']['unit']
+        assert origin['cell'] == cells[header]['id'] and rows[0][header][slice(*origin['text_span'])] == expected
+    assert 'currency' not in fields['17']['qualifiers']
+    assert fields['11']['qualifiers']['currency'] == 'USD'
+    assert fields['9']['qualifiers']['unit'] == '%' and fields['9']['subject'] == 'Delivery'
+    assert 'period' not in fields['9']['qualifiers'] and 'currency' not in fields['9']['qualifiers']

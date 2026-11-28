@@ -45,7 +45,7 @@ P08的`visual_native`只读取本组平面区域，`visual_inventory`独立遍�
 
 研究读取只做无损转译与忠实导出，服务适配负责把已有内容交给用途判断、表格关联、图片保全和页面清理；有损或补答案的逻辑不能进入研究出口。媒体字节、图题、源格、嵌套富文本与失败均有去向，无法获得的信息明确保留缺口。
 
-现有`ContentParseResult`、`ContentRegion`、`TextBlock`和表格类型是有限的服务消费视图，仓库没有名为`DocumentEvidenceIR`的类。原生对象引用、父子关系、分支页身份、原始与派生文字及坐标应由内部证据明确交接，不能仅以native_path或消费视图替代完整原生产物。具体有界调整及迁移依据见[审查第三部分](../../benchmark/reports/lite/moparse-architecture-evaluation-review.md#第三部分统一-ir-审查)，不新增万能IR、旧格式兼容链或公开协议。
+现有`ContentParseResult`、`ContentRegion`、`TextBlock`和表格类型是有限的服务消费视图，仓库没有名为`DocumentEvidenceIR`的类。原生对象引用、父子关系、分支页身份、原始与派生文字及坐标应由内部证据明确交接，不能仅以native_path或消费视图替代完整原生产物。具体有界调整及迁移依据见[审查第三部分](../../benchmark/reports/lite/report.md)，不新增万能IR、旧格式兼容链或公开协议。
 
 2026-10-29工作区的`FinalContentService`在图片与表格处理之后生成实际发布正文，私有`_final_text_evidence`及内部日志保存编辑前组装文字、精确编辑区间和续接状态。业务正文与内部定位分开，评分读取通过编辑区间映射回实际发布字符，不能使用已移除文字给分。PDF图片保全保留实际图片引用，资产ID、物理位置和操作说明留在IR；未解决表格通过文档partial及警告传递。P08当前按前述共同保存入口准入，来源分支不调用P07的PDF原生文字和矢量表格补充。逐组边界仍由[适配专文](../pipelines/README.md)维护，工作区变更不表示线上已切换。
 

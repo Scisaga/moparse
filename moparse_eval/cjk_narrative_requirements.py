@@ -13,15 +13,18 @@ import copy
 import re
 from typing import Any
 
+from .cjk_circumstances import INVEST_ACTION, OUTCOME_NOUN
 from .cjk_measurement_requirements import read_cjk_measurements
 from .narrative_requirements import _Reader, _Unknown
 
 _ACTIONS = ('提供', '拥有', '擁有', '持有', '包括', '包含', '支持', '批准', '审查', '審查',
             '支付', '公布', '发布', '發布', '保存', '存储', '存儲', '检索', '檢索', '释放', '釋放', '是指', '是',
-            '收購', '收购', '審批', '审批', '審閱', '审阅', '披露', '償還', '偿还', '投資', '投资', '增加', '減少', '减少')
+            '收購', '收购', '審批', '审批', '審閱', '审阅', '披露', '償還', '偿还', '增加', '減少', '减少')
 _ACTIONS += ('建立', '健全', '制定', '制訂', '實施', '实施', '列示', '開展', '开展', '符合', '運行', '运行', '實現', '实现')
 _ACTIONS += ('平抑', '穩定', '稳定', '防範', '防范')
-_VERB = re.compile('|'.join(sorted(set(_ACTIONS), key=lambda word: (-len(word), word))))
+_VERB = re.compile('(?:' + '|'.join(sorted(set(_ACTIONS), key=lambda word: (-len(word), word)))
+                   + '|' + INVEST_ACTION
+                   + r')(?!者)|(?:使能|[带帶][动動]|推[动動]|促[进進])(?=' + OUTCOME_NOUN.pattern + ')')
 _MANNER = re.compile(r'(?:持續|持续|不斷|不断|積極|积极|嚴格|严格|逐步|認真|认真|充分|均|共同|依法合規|依法合规|依法|合規|合规|完整準確全面|完整准确全面|科學|科学|穩步|稳步|高度|始終|始终|努力|及時|及时|定期|獨立|独立|書面|书面|主要)+')
 _COMPLETED = re.compile(r'已經|已经|已')
 _MODALS = {'能够': ('ability', 'positive'), '能夠': ('ability', 'positive'), '能': ('ability', 'positive'),
@@ -122,6 +125,8 @@ class _CJKReader(_Reader):
         if any(word in value for word in _CONDITIONS) or _CONTEXT.search(value):
             raise _Unknown('cjk_narrative_embedded_scope_unresolved')
         if actor:
+            if value in {'承诺', '承諾', '拟', '擬', '打算'}:
+                raise _Unknown('cjk_narrative_subject_boundary_unresolved')
             if _PRONOUN.match(value) and value not in _LOCAL_SUBJECT:
                 raise _Unknown('cjk_narrative_pronoun_identity_unresolved')
             if _PREFIX.match(value) or re.search(r'或|并|並|不再|没有|沒有|已经|已經|正在|曾经|曾經|必须|必須|应当|應當', value) or not structured and re.search(r'和|与|與|及', value):
@@ -280,6 +285,7 @@ class _CJKReader(_Reader):
             raise _Unknown('cjk_narrative_predicate_unresolved')
         negative, modal_negative, modality, modal_span = [start, start + 1] if continuation_negative else None, None, None, None
         temporal = None
+        beneficiary = None
         if actor is None:
             a, b = self.trim(start, verb.start())
             completed = next((m for m in _COMPLETED.finditer(self.text, a, b) if m.end() == b), None)
@@ -323,6 +329,15 @@ class _CJKReader(_Reader):
                 raise _Unknown('cjk_narrative_temporal_actor_unresolved')
             if a == b and start > 0 and not self.text[:start].rstrip().endswith(('。', '；', ';')):
                 raise _Unknown('cjk_narrative_subject_boundary_unresolved')
+            if verb[0] == '提供' and not _ACTION_JOIN.search(self.text, verb.end(), end):
+                # A distinct grammatical marker after a printed actor boundary
+                # can introduce the beneficiary of a provision.
+                boundary = re.fullmatch(r'(?P<actor>[^，,；;：:]+?(?:公司|[銀银]行|機構|机构|學校|学校|基金|協會|协会|担保人|申請人|申请人)|[甲乙丙丁])'
+                                        r'(?P<marker>[为為])(?P<beneficiary>[^，,；;：:為为]+)', self.text[a:b])
+                if boundary:
+                    marker = a + boundary.start('marker')
+                    beneficiary = (marker, marker + 1, b)
+                    b = marker
             actor = self.nominal(a, b, actor=True) if a < b else (a, b)
         joins = [] if verb[0] == '是指' else list(_ACTION_JOIN.finditer(self.text, verb.end(), end))
         if joins and (negative or modal_negative):
@@ -344,6 +359,15 @@ class _CJKReader(_Reader):
                      'span': [start, end]}
         else:
             child = self.predicate(actor, predicate_start, end)
+        if beneficiary:
+            from .nominal_syntax import nominal_phrase
+            marker, lo, hi = beneficiary
+            for leaf in self._main_propositions(child):
+                leaf['prepositional_complements'] = [{
+                    'kind': 'prepositional_complement', 'preposition': self.text[marker:lo], 'semantic_role': 'beneficiary',
+                    'attachment': {'kind': 'predicate', 'head': leaf['predicate'], 'attribute': leaf['attribute']},
+                    'head_span': leaf['predicate_span'], 'preposition_span': [marker, lo],
+                    'complement': nominal_phrase(self, lo, hi), 'complement_span': [lo, hi], 'span': [marker, hi]}]
         if actor is not None and ('manner' in locals() and manner or 'completed' in locals() and completed):
             def qualify(node):
                 if node['kind'] == 'proposition':
@@ -470,6 +494,8 @@ class _CJKReader(_Reader):
 
 def read_cjk_narrative(text: str, source: dict[str, Any], *, scope=()) -> dict[str, Any]:
     """Read explicit CJK clauses; completeness never certifies matcher support."""
+    from .lexical_content import standalone_legal_name
+
     if not isinstance(text, str) or not isinstance(source, dict) or not isinstance(source.get('path'), str):
         raise ValueError('CJK narrative requires literal text and its actual source identity')
     parent_span = source.get('text_span')
@@ -478,7 +504,7 @@ def read_cjk_narrative(text: str, source: dict[str, Any], *, scope=()) -> dict[s
                                    or parent_span[1] < parent_span[0]):
         raise ValueError('CJK narrative parent source span is invalid')
     reader = _CJKReader(text, source, scope)
-    result = {'matched': bool(re.search(r'[\u3400-\u9fff]', text)), 'complete': False, 'semantic_complete': False,
+    result = {'matched': bool(re.search(r'[\u3400-\u9fff]', text)) and not standalone_legal_name(text), 'complete': False, 'semantic_complete': False,
               'facts': reader.facts, 'relations': reader.relations, 'semantic_operands': reader.operands,
               'semantic_operand_relations': reader.operand_relations, 'logic': [], 'unresolved': [],
               'blockers': [], 'pending_requirements': [], 'issues': [], 'text_atoms': [], 'controls': [],
@@ -576,6 +602,8 @@ def read_cjk_narrative(text: str, source: dict[str, Any], *, scope=()) -> dict[s
                                                        {'scope': 'joint_changes', 'target_sources': changes}])
                     if str(error) == 'cjk_causal_attachment_declared_uncertain':
                         item['attachment_hypotheses'].insert(0, {'scope': 'former_change', 'target_sources': changes[:1]})
+                else:
+                    item['comparison_domain'] = 'sentence_interpretation'
                 result['unresolved'].append(item)
                 result['blockers'].append(copy.deepcopy(item))
                 result['pending_requirements'].append(copy.deepcopy(item))

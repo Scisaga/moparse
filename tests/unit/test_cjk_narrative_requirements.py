@@ -17,6 +17,24 @@ def triples(result):
     return [(item['subject'], item['attribute'], item['value']) for item in result['facts']]
 
 
+@pytest.mark.parametrize(('text', 'expected'), [
+    ('研发带动新增长。', [('研发', '带动', '新增长')]),
+    ('研發實現穩健發展。', [('研發', '實現', '穩健發展')]),
+    ('坚持服务客户，实现稳健发展。', [('', '坚持', '服务客户'), ('', '实现', '稳健发展')]),
+    ('用户规模持续增长。', [('用户规模', '增长', '')]),
+    ('投資者投資設備。', [('投資者', '投資', '設備')]),
+    ('向投资者发送通知。', []),
+    ('向投資者發送通知。', []),
+])
+def test_change_nouns_and_participant_names_do_not_create_spurious_actions(text, expected):
+    result = read(text)
+    assert triples(result) == expected
+    for item in result['facts']:
+        for key in ('subject', 'attribute', 'value'):
+            if item[key]:
+                assert text[slice(*item[key + '_source']['text_span'])] == item[key]
+
+
 def test_adjacent_copula_and_svo_are_separate_source_bound_requirements():
     text = '星港公司是一家供应商。星港公司提供存储服务。'
     result = read(text, scope=['业务'])
@@ -193,3 +211,20 @@ def test_a_condition_with_a_coordinated_operand_keeps_both_operators():
     assert condition['operator'] == 'if'
     assert condition['operand']['operator'] == 'and'
     assert [item['value'] for item in condition['operand']['operands']] == ['甲类', '乙类']
+
+
+@pytest.mark.parametrize(('size', 'manner'), [('投资规模', '稳步'), ('投資規模', '穩步')])
+def test_investment_noun_and_manner_have_distinct_event_sources(size, manner):
+    result = read(f'本公司{size}{manner}上升。')
+    assert result['complete'] and triples(result) == [(size, '上升', '')]
+    event, = result['facts']
+    assert event['qualifiers'] == {'polarity': 'positive', 'actor': '本公司', 'manner': manner}
+    assert event['subject_source']['text_span'] == [3, 7]
+
+
+def test_investment_scale_is_a_subject_and_investor_can_perform_the_verb():
+    statement = '本行应收款项类投资规模增幅较大。'
+    unresolved = read(statement)
+    assert not unresolved['facts'] and unresolved['text_atoms'][0]['text'] == statement
+    assert triples(read('投资者投资设备。')) == [('投资者', '投资', '设备')]
+    assert triples(read('新增投资额为12万元。')) == [('新增投资额', '为', '12')]
