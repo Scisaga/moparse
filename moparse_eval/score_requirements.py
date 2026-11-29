@@ -14,6 +14,7 @@ from .requirement_graph import (
     evaluation_projection,
     is_deferred_input_scope,
 )
+from .score_interpretations import source_readings
 from .three_layer import canonical
 
 
@@ -77,6 +78,9 @@ def fix_responsibilities(expected):
     )
     content = {}
     units = graph["source_form_requirements"]
+    figure_notes = {(following["source"]["path"], tuple(following["source"]["lines"])): previous
+                    for previous, following in zip(graph["syntax"], graph["syntax"][1:], strict=False)
+                    if previous["kind"] == "image_caption" and previous["scope"] == following["scope"]}
     for index, unit in enumerate(units):
         key = unit["requirement_id"]
         literal = _resolve(graph, unit["source"])
@@ -84,6 +88,10 @@ def fix_responsibilities(expected):
             raise ValueError(f"{key} cannot be traced to original text")
         block = {name: unit[name] for name in ("source", "scope", "parents", "role", "block_index")}
         block.update(text=literal, requirement_id=key)
+        if readings := source_readings(block):
+            block["readings"] = readings
+        if caption := figure_notes.get((block["source"]["path"], tuple(block["source"]["lines"]))):
+            block["preceding_caption"] = {"text": caption["text"], "source": source_location(caption["source"])}
         if ":" in canonical(literal) and (context := _printed_unit_context(graph, block)):
             block["unit_context"] = context
         content[key] = block

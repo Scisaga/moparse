@@ -44,6 +44,10 @@ def contact_office(label):
 def role_label(label: str) -> str:
     if channel := contact_channel(label):
         return channel
+    if re.search(r"抵[銷销]", label) and label.endswith("比例"):
+        stage = re.search(r"(?:抵[銷销]|收入)([前後后])", label)
+        if stage and ("合併經營收入" in label or "合并经营收入" in label or re.fullmatch(r"抵[銷销][前後后]比例", label)):
+            return f"抵銷{stage[1].replace('后', '後')}佔合併經營收入比例"
     return _CANONICAL.get(label, canonical_entity_role(label))
 
 

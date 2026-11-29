@@ -26,6 +26,8 @@ _OUTLINE_ITEM = re.compile(rf'{_OUTLINE_DIGITS}、')
 
 _FRAMED_PAGE = re.compile(r"^\s*(?P<title>.+?)\s*[.．·…]{2,}\s*(?P<open>[-–—])\s*(?P<page>[0-9]{1,4})\s*(?P<close>(?P=open))\s*$")
 _CELL_PAGE_FRAME = re.compile(r"^\s*(?P<title>.+?)\s*[.．·…]{2,}\s*(?P<open>[-–—])\s*(?P<page>[0-9]{1,4})\s*(?P=open)?\s*$")
+_SECTION_PAGE_CELL = re.compile(rf"\s*(?P<title>.+?)\s*[.．·…]{{2,}}\s*(?P<page>{_PAGE})?\s*")
+_SECTION_COMPACT_CELL = re.compile(r"\s*(?P<title>[\u3400-\u9fff][\u3400-\u9fff \t]{1,140}?)(?P<page>[0-9]{1,3})?\s*")
 _PAGE_VALUE = re.compile(rf"(?:{_PAGE})$")
 _PAGE_LABEL = re.compile(r"Pages?|页码|頁碼|页|頁", re.I)
 _TITLE_LABEL = re.compile(r"Title|Entry|Section|Chapter|Contents?|条目|條目|标题|標題|章节|章節|目[录錄]項?", re.I)
@@ -596,7 +598,56 @@ class _Reader:
                        root_evidence=[{"kind": "repeated_framed_page_cells", "source": self.directory_evidence[0]["source"]}])
         return True
 
-    def cells(self, cells: list[dict[str, Any]], source: dict[str, Any], *, native_index: bool = False) -> None:
+    def _section_leader_cells(self, cells, evidence):
+        """Read a contents grid with section ordinals beside title and page cells."""
+        if not self.active or not self.directory_evidence:
+            return False
+        rows = {}
+        for cell in cells:
+            rows.setdefault(cell["row"], {})[cell["col"]] = cell
+        pairs = []
+        unpaired = []
+        led = []
+        for _, row in sorted(rows.items()):
+            if set(row) != {0, 1} or any(c.get("row_span", 1) != 1 or c.get("col_span", 1) != 1 for c in row.values()):
+                unpaired.extend(row.values())
+                continue
+            prefix = _OUTLINE_CHAPTER.fullmatch(row[0]["text"].strip())
+            tail = _SECTION_PAGE_CELL.fullmatch(row[1]["text"])
+            if prefix and tail and tail["page"]:
+                led.append(prefix)
+            tail = tail or _SECTION_COMPACT_CELL.fullmatch(row[1]["text"])
+            if not prefix or not tail or not tail["title"].strip():
+                unpaired.extend(row.values())
+                continue
+            pairs.append((row, prefix, tail))
+        if len({prefix[0] for prefix in led}) < 2 or len({prefix[1] for _, prefix, _ in pairs}) != 1:
+            return False
+        for cell in unpaired:
+            item = evidence(cell, "unresolved")
+            self.result["unresolved"].append({**item, "reason": "section_title_and_page_cuts_unproven"})
+        for row, prefix, tail in pairs:
+            number = evidence(row[0], "section_ordinal")
+            title = evidence(row[1], "toc_title")
+            title["text"], title["source"]["text_span"] = tail["title"], list(tail.span("title"))
+            name = f"{prefix[0]} {title['text']}"
+            roots = [{"kind": "own_section_number_column", "source": number["source"]}]
+            if tail["page"]:
+                page = evidence(row[1], "page_reference")
+                page["text"], page["source"]["text_span"] = tail["page"], list(tail.span("page"))
+                self.entry(name, page["text"], title, page, parents=[], explicit_root=False, root_evidence=roots)
+                self.result["facts"][-1]["row_evidence"].insert(0, number)
+            else:
+                self.result["title_only_entries"].append({
+                    "id": f"{title['source']['block']}/toc/title[{row[1]['row']}]", "title": name,
+                    "page": None, "source": title["source"], "title_evidence": title, "page_evidence": None,
+                    "parentage": "explicit", "parent_path": [], "parent_evidence": [], "root_evidence": roots,
+                    "directory_evidence": copy.deepcopy(self.directory_evidence),
+                })
+        return True
+
+    def cells(self, cells: list[dict[str, Any]], source: dict[str, Any], *, native_index: bool = False,
+              candidate: bool = False) -> None:
         def literal(cell):
             value = cell.get("text", "")
             return value.strip() if isinstance(value, str) else ""
@@ -712,6 +763,8 @@ class _Reader:
             self.issue("toc_cell_position_or_scope_unavailable", source, category="software_unsupported",
                        affected_data_sources=unknown)
         if not declared and not unknown and self._framed_cells(cells, evidence):
+            return
+        if candidate and not declared and not unknown and self._section_leader_cells(cells, evidence):
             return
         page_header = page_headers[0] if len(page_headers) == 1 else None
         if page_header:
@@ -1098,7 +1151,7 @@ class _Reader:
                         declarations.append(copy.deepcopy(self.page_declaration))
                 first = len(self.result["entries"])
                 if block["cells"]:
-                    self.cells(block["cells"], source, native_index=kind in {"document_index", "toc"})
+                    self.cells(block["cells"], source, native_index=kind in {"document_index", "toc"}, candidate=infer_index)
                 elif block.get("text"):
                     self.text(block["text"], source, representation=block.get("text_format", "plain"))
                 if block.get("id") in self.result["handled_block_ids"] and block.get("id") in own_captions:

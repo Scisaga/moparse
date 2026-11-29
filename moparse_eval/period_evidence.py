@@ -23,6 +23,17 @@ _DATE = re.compile(DATE_PATTERN, re.I)
 _CELL_DATE = re.compile(rf'{_ZH_NUMBER}\s*年\s*{_ZH_NUMBER}\s*月\s*{_ZH_NUMBER}\s*日')
 _CELL_YEAR = re.compile(r'\s*(?P<period>(?:19|20)\d{2}\s+年(?:度|末)?)\s*')
 _MONTH_RANGE = re.compile(r'(?:19|20)\d{2}年(?P<first>\d{1,2})月?\s*(?:至|到|[-–—~])\s*(?P<last>\d{1,2})月份?')
+_LOCAL_QUARTER = re.compile(r"第?([一二三四1-4])季度|Q\s*([1-4])|(first|second|third|fourth) quarter", re.I)
+
+
+def local_quarter_number(text):
+    """A quarter printed without a year. The enclosing table supplies its scope separately."""
+    match = _LOCAL_QUARTER.fullmatch(text.strip()) if isinstance(text, str) else None
+    if not match:
+        return None
+    if match[3]:
+        return ("first", "second", "third", "fourth").index(match[3].lower()) + 1
+    return int((match[1] or match[2]).translate(str.maketrans("一二三四", "1234")))
 
 
 def month_range(text, start=0):

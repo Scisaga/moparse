@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 
 from .expected_scoring import PROTOCOL as EXPECTED_PROTOCOL
 from .packaging import inside, package_dataset, read_json, write_json
+from .score_evidence import DEFAULT_PARAMETERS
 
 ROOT = Path(__file__).resolve().parent.parent
 PIPELINES = tuple(f"P{number:02}" for number in range(1, 9))
@@ -34,6 +35,8 @@ def read_scoring_freeze(path: Path, identity: Mapping[str, Any]) -> dict[str, An
         raise ValueError("scoring software differs from the frozen, validated version")
     if record.get("protocol_id") != SCORING_PROTOCOL["id"]:
         raise ValueError("scoring protocol differs from the frozen version")
+    if record.get("parameters") != DEFAULT_PARAMETERS.manifest():
+        raise ValueError("scoring parameters differ from the frozen version")
     validation = record.get("validation")
     if not isinstance(validation, Mapping) or validation.get("status") != "passed":
         raise ValueError("scoring freeze must record passed engineering validation")
@@ -42,6 +45,13 @@ def read_scoring_freeze(path: Path, identity: Mapping[str, Any]) -> dict[str, An
     criteria = Path(validation["criteria"])
     if hashlib.sha256(criteria.read_bytes()).hexdigest() != validation.get("criteria_sha256"):
         raise ValueError("the independent criteria differ from the scoring freeze")
+    evidence = Path(validation["evidence"])
+    if hashlib.sha256(evidence.read_bytes()).hexdigest() != validation.get("evidence_sha256"):
+        raise ValueError("the verification evidence differs from the scoring freeze")
+    declarations = {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest()
+                    for name in ("pyproject.toml", "uv.lock")}
+    if record.get("dependency_declarations") != declarations:
+        raise ValueError("the dependency declarations differ from the scoring freeze")
     return record
 
 

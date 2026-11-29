@@ -9,10 +9,26 @@ from rapidfuzz.fuzz import partial_ratio_alignment
 from .score_alignment import position_context
 from .score_business import _META
 from .score_document import HEADINGS, label_key
-from .score_records import matched_record_fields, reference_record
+from .score_records import _ROW_ROLE, matched_record_fields, reference_record
 from .three_layer import canonical
 
 _METADATA_FIELD = re.compile(rf"(?<![^\s;；])({_META.pattern})\s*[:：]")
+_COMPACT_PERIOD = re.compile(
+    r"^[^：:\n]{1,120}[:：]\s*(?P<period>\d{4}年(?:\d{1,2}[-–至])?\d{1,2}月(?:\d{1,2}日)?)"
+    r"\s*(?=[+−\-\d(（])"
+)
+_DISPLAY_MATH = re.compile(r"(?:\$\$?.+\$\$?|\\\[.+\\\])", re.S)
+_MATH_OPERATORS = re.compile(r"\\(?:frac|dfrac|tfrac|sum|prod|sqrt|int|lim|exp|log)\b")
+_SUPERSCRIPTS = "⁰¹²³⁴⁵⁶⁷⁸⁹"
+_LEADING_NOTE = re.compile(rf"^[{_SUPERSCRIPTS}]+\s+\S")
+_TEX_NOTE = re.compile(r"\$\s*\^\{\s*(\d+)\s*\}\s*\$|\\\(\s*\^\{\s*(\d+)\s*\}\s*\\\)")
+_NOTE_DIGITS = str.maketrans("0123456789", _SUPERSCRIPTS)
+
+
+def _formula_shape(text):
+    """Use operator structure to locate a formula while preserving its literal edits."""
+    return tuple("frac" if match[1:] in {"frac", "dfrac", "tfrac"} else match[1:]
+                 for match in _MATH_OPERATORS.findall(text))
 
 
 def edits(previous, actual):
@@ -91,6 +107,8 @@ def _record_locations(expected, answers):
         return None
     ranked = []
     for candidate in candidates:
+        if not answers.serialized_scope_matches(expected, candidate):
+            continue
         rank, conflict = answers.alignment.position(expected, candidate.part, own=candidate.scopes)
         if not conflict:
             ranked.append(((answers.alignment.on_expected_page(expected, candidate.part), rank), candidate))
@@ -251,10 +269,14 @@ def _literal_metadata(wanted, answers, used):
                 continue
             part = answers.document.part_at(field["source"])
             if part and not position_context(wanted, answers.document, part)[1]:
-                candidates.append((part, field["attribute_source"]["text_span"][0], field["source"]["text_span"][1]))
+                spans = [(part, field["attribute_source"]["text_span"][0], field["source"]["text_span"][1])]
+                for origin in field.get("value_sources", ())[1:]:
+                    if label_part := answers.document.part_at(origin):
+                        spans.append((label_part, *origin["text_span"]))
+                candidates.append(spans)
         if len(candidates) != 1:
             return None
-        cuts.extend(candidates)
+        cuts.extend(candidates[0])
     if len({part.source.get("page") for part, _, _ in cuts}) != 1:
         return None
     spans = []
@@ -267,11 +289,39 @@ def _literal_metadata(wanted, answers, used):
 
 
 def _grouped_spans(wanted, answers):
+    if (";" in wanted["text"] or "；" in wanted["text"]) and (span := answers.serialized_record_span(wanted)):
+        return span
     if (match := answers.locate_record(wanted)) and match[1].orientation == "column":
         record = match[1]
         parts = [record.part, *(answers.document.part_at(field.source) for field in record.fields)]
         if all(parts):
             return [(part, 0, len(part.text)) for part in parts]
+    if match := _COMPACT_PERIOD.match(wanted["text"]):
+        record = reference_record(wanted)
+        if record:
+            choices = []
+            for candidate in answers.records.get(label_key(record.name), ()):
+                part = candidate.part
+                # A delivered row can add a scope wrapper and an explicit
+                # field label before the separately printed period and value.
+                if part.table or len(candidate.fields) != 1:
+                    continue
+                field = candidate.fields[0]
+                axis = field.label_source.get("text_span")
+                if not axis or not label_key(match["period"]) == label_key(field.label):
+                    continue
+                rank, conflict = answers.alignment.position(wanted, part, own=candidate.scopes)
+                if conflict:
+                    continue
+                for wrapper in re.finditer(r"(?<![^；;])\s*([^:：；;]+)[:：]\s*([^；;]+)(?=[；;])", part.text[:axis[0]]):
+                    if (_ROW_ROLE.fullmatch(wrapper[1].strip()) and not part.text[wrapper.end() + 1:axis[0]].strip()
+                            and label_key(record.name) in label_key(wrapper[2])):
+                        end = field.literal_span[1] if field.literal_span else len(part.text)
+                        choices.append(((answers.alignment.on_expected_page(wanted, part), rank),
+                                        (part, wrapper.start(2), end)))
+            choices.sort(key=lambda item: item[0], reverse=True)
+            if choices and (len(choices) == 1 or choices[0][0] > choices[1][0]):
+                return [choices[0][1]]
     if hit := answers.alignment.grouped_span(wanted):
         view, span = hit
         return list(view.covered_parts(*span))
@@ -290,6 +340,43 @@ def _edit_row(row, left, text, strict, actual, reason):
         ],
         "outcome": "correct" if left == text else "incorrect",
     }
+
+
+def _formula_literal(wanted, signature, answers, used):
+    matches = []
+    for part in answers.document.parts:
+        if not (part.role == "equation" or _DISPLAY_MATH.fullmatch(part.text.strip())):
+            continue
+        if _formula_shape(part.text) != signature:
+            continue
+        rank, conflict = answers.alignment.position(wanted, part)
+        on_page = answers.alignment.on_expected_page(wanted, part)
+        if not conflict and (on_page or part.source.get("page") is None and rank >= 4):
+            matches.append(part)
+    if len(matches) == 1:
+        part = matches[0]
+        return _allocate_spans([(part, 0, len(part.text))], used)
+
+
+def _note_literal(left, wanted, answers, used):
+    matches = []
+    for part in answers.document.parts:
+        if not _TEX_NOTE.match(part.text.strip()):
+            continue
+        rendered = canonical(_TEX_NOTE.sub(lambda match: (match[1] or match[2]).translate(_NOTE_DIGITS), part.text))
+        if not _LEADING_NOTE.match(rendered):
+            continue
+        distance = Levenshtein.distance(left, rendered)
+        rank, conflict = answers.alignment.position(wanted, part)
+        if distance <= 0.30 * len(left) and not conflict:
+            matches.append(((distance, -answers.alignment.on_expected_page(wanted, part), -rank), part, rendered))
+    matches.sort(key=lambda item: item[0])
+    if matches and (len(matches) == 1 or matches[0][0] < matches[1][0]):
+        _, part, rendered = matches[0]
+        if allocation := _allocate_spans([(part, 0, len(part.text))], used):
+            _, raw, pieces = allocation
+            if pieces:
+                return rendered, raw, pieces
 
 
 def _align_fragment(left, expected, answers, used, owned_views):
@@ -359,6 +446,8 @@ def score_text(rows, answers):
     used = defaultdict(list)
     results = {}
     prepared = []
+    signatures = Counter(_formula_shape(row["expected"]["text"]) for row in rows
+                         if _DISPLAY_MATH.fullmatch(row["expected"]["text"].strip()))
     for row in rows:
         expected = row["expected"]
         syntax = context.get(tuple(row["source"]["lines"]), {})
@@ -371,6 +460,13 @@ def score_text(rows, answers):
                                      -entry[0]["weight"], entry[0]["id"]))
     for row, wanted, locations, group in prepared:
         left = canonical(wanted["text"])
+        if _DISPLAY_MATH.fullmatch(left) and (signature := _formula_shape(left)) and signatures[signature] == 1:
+            if (formula := _formula_literal(wanted, signature, answers, used)) and formula[2]:
+                results[row["id"]] = _edit_row(row, left, *formula, "own_printed_formula_alignment")
+                continue
+        if _LEADING_NOTE.match(left) and (note := _note_literal(left, wanted, answers, used)):
+            results[row["id"]] = _edit_row(row, left, *note, "superscript_note_printed_alignment")
+            continue
         if metadata := _literal_metadata(wanted, answers, used):
             literal, raw, pieces = metadata
             reason = "own_notice_metadata_literal" if pieces else "notice_metadata_already_allocated"

@@ -439,5 +439,6 @@ def markdown_observation(markdown: str, *, sample_id: str, pipeline: str, pages:
             block["cells"] = copy.deepcopy(element.cells)
         blocks.append(block)
     return {"sample_id": sample_id, "pipeline": pipeline, "status": "success",
+            "empty_delivered_text": not markdown.strip(),
             "pages": [{"page": pages[0] if len(pages) == 1 else None, "blocks": blocks}],
             "relations": [], "assets": []}

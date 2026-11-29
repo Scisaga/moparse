@@ -4,7 +4,9 @@ import re
 import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from functools import cached_property
 
+from markdown_it.rules_block.table import escapedSplit
 from rapidfuzz.distance import Levenshtein
 
 from .context_evidence import native_rectangle
@@ -328,6 +330,7 @@ def _rank_views(parts):
 
 class Document:
     def __init__(self, observation):
+        self.observation = observation
         self.parts = printed_parts(observation)
         self.tables = _printed_tables(self.parts)
         self.graph = read_candidate(observation)
@@ -414,6 +417,68 @@ class Document:
             cards[sentence.position] = label
         return cards
 
+    @cached_property
+    def blank_table_cells(self):
+        """Only explicitly delivered empty cells have a structural position."""
+        blanks = defaultdict(dict)
+        for page in self.observation.get("pages", ()):
+            for block in page.get("blocks", ()):
+                table = self.tables.get(block.get("id"))
+                if not table:
+                    continue
+                raw_rows = (block.get("public_raw") or block.get("text") or "").splitlines()
+                for cell in block.get("cells") or ():
+                    row, col = cell["row"], cell["col"]
+                    if (cell.get("text") != "" or not cell.get("id") or not table.rows.get(row)
+                            or cell.get("col_span", 1) != 1 or cell.get("row_span", 1) != 1):
+                        continue
+                    if (cell.get("native_syntax") or {}).get("format") == "gfm":
+                        index = row + int(row > 0)
+                        if index >= len(raw_rows):
+                            continue
+                        columns = escapedSplit(raw_rows[index].strip())
+                        if columns and columns[0] == "":
+                            columns = columns[1:]
+                        if columns and columns[-1] == "":
+                            columns = columns[:-1]
+                        if col >= len(columns) or columns[col].strip():
+                            continue
+                    anchor = table.rows[row][0]
+                    source = {**_part_source(block, page.get("page")), "row": row, "column": col,
+                              "row_span": 1, "col_span": 1, "cell": cell["id"], "native_path": cell.get("native_path")}
+                    if cell.get("source_lines"):
+                        source["lines"] = cell["source_lines"]
+                    blanks[block["id"], row][col] = Part("", source, anchor.position, "cell", anchor.headings,
+                                                        (), anchor.table, row, anchor.rectangle)
+        return blanks
+
+    @cached_property
+    def isolated_latin_letters(self):
+        """Certify the physical text inventory when the delivery contains only isolated Latin letters."""
+        pages = self.observation.get("pages", [])
+        native = self.observation.get("native_reading", {}).get("source") == "saved_native_json"
+        markdown = "empty_delivered_text" in self.observation
+        if (not self.parts or self.problems or self.status not in {"success", "completed"} or not (native or markdown)
+                or native and any(page.get("status") != "completed" for page in pages)):
+            return None
+        letters = set()
+        for page in pages:
+            for block in page["blocks"]:
+                # Inspect the saved text even for a block that the structure reader did not expose.
+                surfaces = [native_visible_text(block), *(c.get("text", "") for c in block.get("cells") or ())]
+                for text in surfaces:
+                    if not isinstance(text, str):
+                        return None
+                    for word in re.findall(r"[A-Za-z]+", unicodedata.normalize("NFKC", text)):
+                        if len(word) > 1:
+                            return None
+                        letters.add(word.casefold())
+        if len(letters) > 2:
+            return None
+        return {"input": self.observation.get("candidate_source"), "letters_printed": sorted(letters),
+                "pages": [page.get("page") for page in pages], "blocks": sum(len(p["blocks"]) for p in pages),
+                "parts": len(self.parts), "from": self.parts[0].source, "to": self.parts[-1].source}
+
     def _views(self):
         views = [View((part,)) for part in self.parts]
         for index, part in enumerate(self.parts):
@@ -467,6 +532,9 @@ class Document:
         scored.sort(key=lambda hit: (-hit[0], len(self.views[hit[1]].parts), hit[1]))
         return [(self.views[index], score) for score, index in scored[:maximum]]
 
+    def label_views(self, text):
+        return (self.views[index] for index in self._exact_labels.get(label_key(text), ()))
+
     def part_at(self, source):
         found = self.by_block.get(source.get("block")) or self.by_path.get(source.get("path"))
         if not found and source.get("lines"):
@@ -477,6 +545,10 @@ class Document:
             for part in found:
                 if part.row == source["row"] and part.source.get("column") == source.get("column", source.get("col")):
                     return part
+            blank = self.blank_table_cells.get((source.get("block"), source["row"]), {}).get(
+                source.get("column", source.get("col")))
+            if blank and source.get("cell") == blank.source["cell"]:
+                return blank
         if source.get("cell"):
             for part in found:
                 if part.source.get("cell") == source["cell"] or part.source.get("native_path") == source["cell"]:

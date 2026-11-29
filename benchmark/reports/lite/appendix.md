@@ -32,12 +32,12 @@ P07 和 P08 的 CPU 后处理成本按历史执行正文单列。右列是 quali
 
 ## 冻结复评对账
 
-12 组各有 173 份输出并使用同一责任分母。账本核对了 210,114 条 T、379,020 条 L 和 154,332 条 B 记录，以及 126,060 个 Expected 位置和 231,840 个候选位置。候选地址核查包括 Native 块、表格格位和交付正文行号。同一输出内的重复地址只计一次。软件读回异常为零，待判和冲突证据保存在各项账本。[复评对账](../../runs/lite/scores/current/verification.json) · [逐项索引](../../runs/lite/scores/current/index.json)
-
-按选段的总分比较，P07 有 165 对持平、2 对上升和 2 对下降，P08 有 163 对持平、3 对上升和 3 对下降。两组各有 4 对的选段至少一层分母为零，故无三层总分。主报告的组分数按固定责任加权汇总。[逐组选段对账](../../runs/lite/scores/current/verification.json)
+当前冻结复评逐份核对 T 的字符编辑、L 的 379,020 票和 B 的 154,332 票。每份输出的逐项账本可复算对应的层分和总分。五处输入边界在 12 组中沿用。冻结清单记录同一批 Expected、原生观测、实际交付及原始计时的校验值。[复评对账](../../runs/lite/scores/current/verification.json) · [逐项索引](../../runs/lite/scores/current/index.json)
 
 ## 旧评分产物清理
 
 Lite 运行目录的实际磁盘占用由 99.85 GiB 降至 16.18 GiB，释放 83.67 GiB。删除旧逐项判决、要求图、读回副本、评分索引和临时评分软件。混合目录按文件用途处理。清单核对的 35,923 个保留路径大小、修改时间和文件身份一致。原始 Native、两代实际交付、资源和执行记录可从原路径追溯。[清理汇总](../../runs/lite/calibration/cleanup-summary.json) · [删除与保留清单](../../runs/lite/calibration/cleanup-files.json.gz) · [旧评分软件副本清单](../../runs/lite/calibration/cleanup-remaining-software.json.gz)
 
-冻结复评的压缩逐项结果、索引和冻结文件合计占用约 140 MiB。当前评分账本集中在同一目录。[账本索引](../../runs/lite/scores/current/index.json) · [占用核对](../../runs/lite/scores/current/verification.json)
+上一次清理删除了更早账本的 2,079 个文件、中断尝试的 1,933 个文件，以及 7 份旧软件校准结果。清理前后 34,597 个原生和交付文件、资源、计时和执行记录的路径、大小、文件身份与修改时间一致，3,555 个冻结输入的校验值也一致。历次抽查中事先写定的判据与原文位置单独保留。[清理清单](../../runs/lite/calibration/interpretation-cleanup.json.gz) · [历次独立判据及位置](../../runs/lite/calibration/prior-source-criteria.json.gz)
+
+连续评分复评完成对账后替换了上一套正式账本。当前逐项账本、索引、冻结清单和核验记录约占 239 MiB。本轮独立留出判据和压缩校准证据合计约 190 KiB。[当前对账记录](../../runs/lite/scores/current/verification.json) · [本轮校准证据](../../runs/lite/calibration/continuous-calibration.json.gz)

@@ -13,12 +13,19 @@ from math import fsum
 from pathlib import Path
 from typing import Any
 
-from .candidate_delivery import final_delivery, native_delivery
 from .expected_readback import declared_scope, markdown_observation, read_expected
-from .expected_scoring import LAYERS, PROTOCOL, grade_expected
+from .expected_scoring import (
+    LAYERS,
+    LITE_DENOMINATORS,
+    PROTOCOL,
+    ScoreReadbackError,
+    _layer,
+    grade_expected,
+)
 from .native_readback import read_native_relations
 from .packaging import inside, read_json, write_json
 from .saved_native import read_saved_native
+from .score_evidence import DEFAULT_PARAMETERS
 from .score_requirements import audit_responsibilities, fix_responsibilities
 from .trace_storage import read_score, share_evidence
 
@@ -26,11 +33,14 @@ PIPELINES = tuple(f"P{i:02}" for i in range(1, 9))
 FINAL_GROUPS = tuple(f"{pipeline}-{variant}" for pipeline in ("P07", "P08") for variant in ("baseline", "current"))
 ANALYSIS_WORKERS = 16
 ROOT = Path(__file__).resolve().parent.parent
+_FAILED_CANDIDATE = {"failed", "error"}
 
 
 def native_observation(run: Path, case: dict[str, Any]) -> dict[str, Any]:
     source = inside(run, case["observation"])
     if not source.is_file():
+        if case.get("status") not in _FAILED_CANDIDATE:
+            raise ScoreReadbackError(f"missing recorded Native observation: {source}")
         return {"sample_id": case["sample_id"], "pipeline": case["pipeline"], "status": "failed",
                 "pages": [], "relations": [], "candidate_source": str(source),
                 "errors": [{"reason": "declared_candidate_not_produced"}]}
@@ -52,7 +62,6 @@ def native_observation(run: Path, case: dict[str, Any]) -> dict[str, Any]:
         observation.setdefault("errors", []).append(diagnostic)
     observation["native_status"] = diagnostic["status"]
     observation["candidate_source"] = str(source)
-    observation["asset_delivery"] = native_delivery(source, observation)
     return observation
 
 
@@ -89,8 +98,9 @@ def final_observation(source: Path, *, sample_id: str, pipeline: str, pages: lis
         markdown = source.read_text(encoding="utf-8")
         observation = markdown_observation(markdown, sample_id=sample_id,
                                            pipeline=pipeline, pages=pages)
-        observation["asset_delivery"] = final_delivery(source, markdown, metadata or {})
     else:
+        if (metadata or {}).get("status") not in _FAILED_CANDIDATE:
+            raise ScoreReadbackError(f"missing recorded delivered Markdown: {source}")
         observation = {"sample_id": sample_id, "pipeline": pipeline, "status": "failed",
                        "pages": [], "relations": [], "errors": [{"reason": "final_markdown_not_produced"}]}
     for key in ("timing", "resources"):
@@ -150,7 +160,7 @@ def _write_compact_score(destination: Path, score: dict[str, Any]) -> None:
             else:
                 writer = nullcontext(stream)
             with writer as output:
-                json.dump(share_evidence(score), output, ensure_ascii=False, separators=(",", ":"))
+                json.dump(share_evidence(score), output, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
                 output.write("\n")
         partial.replace(destination)
     finally:
@@ -233,6 +243,8 @@ def _score_sample(task):
     sample, expected_root, group_cases, output, checklist = task
     expected = read_expected(sample, expected_root)
     reference = fix_responsibilities(expected)
+    if reference["source_readback"]:
+        raise ValueError(f"{sample['id']} has unread Expected responsibilities: {reference['source_readback']}")
     if checklist is not None:
         audit = audit_responsibilities(reference, checklist)
         if any(audit[key] for key in ("missing", "new", "rebound")) or not audit["denominators_match"]:
@@ -240,17 +252,23 @@ def _score_sample(task):
     records = []
     for group, directory, case in group_cases:
         source = _candidate_file(directory, case, final=group in FINAL_GROUPS)
-        if group in FINAL_GROUPS:
-            observation = final_observation(source, sample_id=sample["id"], pipeline=case["pipeline"],
-                pages=list(range(1, len(sample["source_pages"]) + 1)), metadata=case)
-        else:
-            observation = native_observation(directory, case)
-        score = grade_expected(expected, observation, reference=reference)
+        for attempt in range(2):
+            try:
+                if group in FINAL_GROUPS:
+                    observation = final_observation(source, sample_id=sample["id"], pipeline=case["pipeline"],
+                        pages=list(range(1, len(sample["source_pages"]) + 1)), metadata=case)
+                else:
+                    observation = native_observation(directory, case)
+                score = grade_expected(expected, observation, reference=reference)
+                break
+            except Exception as error:
+                if attempt:
+                    raise RuntimeError(f"failed to score {group}/{sample['id']} after two attempts: {error}") from error
+                print(json.dumps({"retry": [group, sample["id"]], "error": str(error)}, ensure_ascii=False), flush=True)
         score["group"] = group
         score["candidate_source"] = str(source)
         if group in PIPELINES:
             score["native_source"] = str(source.with_name("native.json"))
-        score["asset_delivery"] = observation.get("asset_delivery")
         relative = Path("items") / group / (sample["id"] + ".json.gz")
         path = output / relative
         _write_compact_score(path, score)
@@ -274,11 +292,13 @@ def combine_layers(records):
             extra = {"edits": dict(changes)}
         else:
             count = fsum(layer["numerator"] for layer in layers)
-            extra = {"pending_weight": sum(layer["pending_weight"] for layer in layers)}
+            credits = Counter()
+            for layer in layers:
+                credits.update(layer["credit_counts"])
+            extra = {"credit_counts": dict(credits)}
         numerator = max(0, count)
-        complete = not any(record["software_readback"] for record in records)
         combined[name] = {"denominator": denominator, "numerator": numerator,
-                          "score": 100 * numerator / denominator if denominator and complete else None, **extra}
+                          "score": 100 * numerator / denominator if denominator else None, **extra}
     values = [layer["score"] for layer in combined.values()]
     return {"layers": combined, "score": fsum(values) / 3 if None not in values else None}
 
@@ -286,7 +306,10 @@ def combine_layers(records):
 def reconcile_scores(index_path):
     """Recompute the index from its one saved set of per-item traces."""
     index = read_json(index_path)
+    if index["protocol"] != PROTOCOL or index["parameters"] != DEFAULT_PARAMETERS.manifest():
+        raise ValueError("score index differs from the continuous scoring contract")
     grouped = defaultdict(list)
+    identities = {}
     cases = set()
     for record in index["records"]:
         group, sample = record["group"], record["sample_id"]
@@ -298,27 +321,36 @@ def reconcile_scores(index_path):
         if _trace_sha256(path) != record["sha256"]:
             raise ValueError(f"trace bytes differ from index: {path}")
         trace = read_score(path)
-        if (trace["group"], trace["sample_id"], trace["layers"]) != (
-                record["group"], record["sample_id"], record["layers"]):
+        if (trace["group"], trace["sample_id"], trace["status"], trace["layers"]) != (
+                record["group"], record["sample_id"], record["status"], record["layers"]):
             raise ValueError(f"trace totals differ from index: {path}")
-        if record.get("software_readback") != len(trace["software_readback"]) or trace["score"] != record["score"]:
-            raise ValueError(f"trace status or score differs from index: {path}")
-        from .expected_scoring import _layer
+        if (record["software_readback"] or trace["software_readback"] or trace["source_diagnostics"]
+                or trace["protocol"] != PROTOCOL["id"]):
+            raise ValueError(f"invalid software or readback status in {path}")
+        responsibilities = {(row["layer"], row["id"], row["weight"]) for row in trace["outcomes"]
+                            if row["role"] != "candidate_insertion"}
+        if identities.setdefault(sample, responsibilities) != responsibilities:
+            raise ValueError(f"responsibilities differ by group: {sample}")
 
         for name in LAYERS:
             layer = record["layers"][name]
             rows = [row for row in trace["outcomes"] if row["layer"] == name]
             calculated = _layer(rows, name, layer["denominator"])
-            if layer["score"] is None:
-                calculated["score"] = None
             if layer != calculated:
                 raise ValueError(f"item totals differ for {name}: {path}")
+        layer_scores = [layer["score"] for layer in trace["layers"].values()]
+        score = fsum(layer_scores) / len(LAYERS) if None not in layer_scores else None
+        if trace["score"] != score or record["score"] != score:
+            raise ValueError(f"three-layer total differs from the score ledger: {path}")
     if "groups" in index and {group: combine_layers(values) for group, values in grouped.items()} != index["groups"]:
         raise ValueError("group totals differ from the trace index")
     if index.get("state") == "complete":
         inventory = {row["sample_id"] for row in grouped[PIPELINES[0]]}
         if (set(grouped) != set(PIPELINES + FINAL_GROUPS) or len(inventory) != index["declared_samples"]
-                or any({row["sample_id"] for row in rows} != inventory for rows in grouped.values())):
+                or len(inventory) != 173
+                or any({row["sample_id"] for row in rows} != inventory for rows in grouped.values())
+                or any({name: layer["denominator"] for name, layer in total["layers"].items()} != LITE_DENOMINATORS
+                       for total in index["groups"].values())):
             raise ValueError("the saved-output groups do not share one complete selection")
     return index
 
@@ -359,20 +391,17 @@ def evaluate_saved(run, output, *, expected_root, freeze=None, selections=()):
     output.mkdir(parents=True, exist_ok=False)
     records = []
     try:
+        context = multiprocessing.get_context("spawn")
+        with ProcessPoolExecutor(max_workers=ANALYSIS_WORKERS, mp_context=context) as pool:
+            for batch in pool.map(_score_sample, tasks):
+                records.extend(batch)
+                print(json.dumps({"completed": len(records), "declared": len(selections)}), flush=True)
         if formal:
-            context = multiprocessing.get_context("spawn")
-            with ProcessPoolExecutor(max_workers=ANALYSIS_WORKERS, mp_context=context) as pool:
-                for batch in pool.map(_score_sample, tasks):
-                    records.extend(batch)
-                    print(json.dumps({"completed": len(records), "declared": len(selections)}), flush=True)
             if frozen["inputs"] != frozen_inputs(run, expected_root, samples, groups, manifest):
                 raise ValueError("original inputs changed during scoring")
             if code_identity()["software_id"] != identity["software_id"]:
                 raise ValueError("the scorer changed during the frozen run")
             write_json(output / "freeze.json", frozen)
-        else:
-            for task in tasks:
-                records.extend(_score_sample(task))
     except BaseException:
         write_json(output / "index.json", {"state": "interrupted", "records_completed": len(records)})
         raise
@@ -382,8 +411,16 @@ def evaluate_saved(run, output, *, expected_root, freeze=None, selections=()):
                        for value in totals.values()}) != 1:
         raise ValueError("output groups diverged from the frozen denominator")
     index = output / "index.json"
-    write_json(index, {"state": "complete" if formal else "calibration", "protocol": PROTOCOL, "software": identity,
-                       "analysis_workers": ANALYSIS_WORKERS if formal else 1, "declared_samples": len(samples),
+    draft = output / ".index.json"
+    write_json(draft, {"state": "complete" if formal else "calibration", "protocol": PROTOCOL,
+                       "parameters": DEFAULT_PARAMETERS.manifest(), "software": identity,
+                       "analysis_workers": ANALYSIS_WORKERS, "declared_samples": len(samples),
                        "records": records, "groups": totals})
-    reconcile_scores(index)
+    try:
+        reconcile_scores(draft)
+        draft.replace(index)
+    except BaseException:
+        draft.unlink(missing_ok=True)
+        write_json(index, {"state": "interrupted", "records_completed": len(records)})
+        raise
     return index

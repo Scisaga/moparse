@@ -29,7 +29,7 @@ _COUNTS = {"人": "people", "person": "people", "persons": "people", "people": "
            "pt": "points", "pts": "points", "point": "points", "points": "points",
            "employees": "people", "股": "shares", "share": "shares", "shares": "shares",
            "件": "items", "个": "items", "個": "items", "item": "items", "items": "items",
-           "户": "households", "戶": "households", "台": "machines", "次": "occurrences"}
+           "户": "households", "戶": "households", "台": "machines", "次": "occurrences", "座": "facilities"}
 # Exact physical units only. SI prefixes retain their printed case.
 PHYSICAL_UNITS = {"毫克/升": "mg/L", "mg/L": "mg/L", "吨": "t", "噸": "t",
                   "平方公里": "km2", "平方千米": "km2", "平方公尺": "m2", "平方米": "m2",
